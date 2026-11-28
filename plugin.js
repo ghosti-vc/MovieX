@@ -2,7 +2,7 @@
 // Token: sha256(cert:paquete::seed:minutoEpoch).minutoEpoch
 // Servidores: base64(base64) -> AES-256-CBC (llave e IV fijos del sitio) -> JSON
 
-const VERSION_PLUGIN = "1.3.2";
+const VERSION_PLUGIN = "1.3.3";
 
 const BASE = "https://pelisjuanita.com/tv/app";
 const ORIGEN = "https://pelisjuanita.com";
@@ -356,13 +356,16 @@ function recolectar(r, out, hondura) {
   }
 }
 
+// Para el log: quita lo que va después del "?" (ahí viajan tokens y la IP).
+function sinQuery(s) { return String(s).replace(/\?[^"'\s,}]*/g, "?…"); }
+
 async function capturar(url) {
   await kino.sleep(0);
   const r = await kino.browser.capture(url, {
     captureAll: kino.browser.captureAll === true,
     timeoutMs: 7000
   });
-  try { kino.log("cruda " + JSON.stringify(r).slice(0, 260)); } catch (e) {}
+  try { kino.log("cruda " + sinQuery(JSON.stringify(r)).slice(0, 260)); } catch (e) {}
 
   const cands = [];
   recolectar(r, cands, 0);
@@ -373,7 +376,7 @@ async function capturar(url) {
     if (!c.url || vistos[c.url]) continue;
     vistos[c.url] = true;
     if (esBasura(c.url)) continue;
-    kino.log("cand " + String(c.url).slice(0, 150));
+    kino.log("cand " + sinQuery(c.url).slice(0, 150));
     buenos.push(c);
   }
   if (!buenos.length) return null;
@@ -610,11 +613,31 @@ export async function prepare(ref) {
   return true;
 }
 
+// Revisa que una lista HLS abra de verdad (conexión, 404/5xx o respuesta que no es lista). Lo dudoso se deja pasar;
+// los videos mp4 no se descargan para revisarlos.
+async function abre(stream, ms) {
+  const u = String(stream.url || "");
+  const hls = esHls(u) || /mpegurl/i.test(String(stream.mime || ""));
+  if (!hls) return { ok: true, why: "sin revisar (no es HLS)" };
+  try {
+    const r = await kino.fetch(u, { headers: Object.assign({}, stream.headers || {}), timeoutMs: ms });
+    if (r.status === 404 || r.status === 410 || r.status >= 500) return { ok: false, why: "http " + r.status };
+    if (!r.ok) return { ok: true, why: "http " + r.status + " (se deja pasar)" };
+    const tx = String(await r.text()).slice(0, 300);
+    if (tx.indexOf("#EXTM3U") < 0) return { ok: false, why: "no es una lista HLS" };
+    return { ok: true, why: "abre" };
+  } catch (e) {
+    const m = String((e && (e.code || e.message)) || e);
+    if (/timeout|timed/i.test(m)) return { ok: true, why: "tardó (se deja pasar)" };
+    return { ok: false, why: "no conecta: " + m.slice(0, 40) };
+  }
+}
+
 export async function resolve(ref) {
   await kino.sleep(0);
   const partes = String(ref || "").split("#");
   const base = partes[0];
-  const pedido = Number(partes[1]) || 0;
+  const pedido = partes.length > 1 && partes[1] !== "" && Number.isFinite(Number(partes[1])) ? Number(partes[1]) : -1; // -1 = ninguno elegido (el servidor 0 también se puede elegir)
   kino.log("resolve v" + VERSION_PLUGIN + " pedido=" + pedido + " ref=" + base);
 
   const det = await detalle(base);
@@ -641,23 +664,24 @@ export async function resolve(ref) {
   indices.sort((a, b) => puntaje(b) - puntaje(a));
 
   const orden = [];
-  if (pedido > 0 && lista[pedido]) orden.push(pedido);
+  if (pedido >= 0 && lista[pedido]) orden.push(pedido);
   for (const i of indices) {
     if (i === pedido) continue;
-    if (orden.length >= 3) break;
+    if (orden.length >= 4) break;
     orden.push(i);
   }
 
-  const limite = Date.now() + 20000;
+  const inicio = Date.now();
+  const fin = inicio + 19000;
   let muerto = false;
   let cambio = false;
+  const penaliza = (s, n) => { rank[s.nombre] = Math.max((Number(rank[s.nombre]) || 0) - n, -20); cambio = true; };
 
-  for (const i of orden) {
-    if (muerto || Date.now() > limite) break;
+  // Un servidor: captura el video y comprueba que abre. Devuelve el video o null.
+  const intentar = async (i) => {
     const s = lista[i];
-    if (!s || !s.url) continue;
+    if (!s || !s.url) return null;
     kino.log("intento " + i + " " + s.nombre);
-
     let stream = null;
     if (esDirecto(s.url) || esHls(s.url)) {
       stream = { url: s.url, mime: mimeDe(s.url) };
@@ -671,23 +695,56 @@ export async function resolve(ref) {
         }
       } catch (e) {
         const cod = String((e && (e.code || e.message)) || "");
-        kino.log("fallo " + i + ": " + cod);
+        kino.log("fallo " + i + ": " + cod.slice(0, 80));
         if (cod.indexOf("not_allowed") >= 0) muerto = true;
+        penaliza(s, /timeout/i.test(cod) ? 3 : 1); // un servidor que se queda esperando baja más
+        return null;
       }
     }
+    if (!stream) { penaliza(s, 1); return null; }
+    const v = await abre(stream, Math.max(1500, Math.min(3000, fin - Date.now() - 500)));
+    kino.log("revisión " + i + " " + s.nombre + ": " + v.why);
+    if (!v.ok) { penaliza(s, 3); return { i, s, stream, malo: true }; }
+    return { i, s, stream };
+  };
 
-    if (stream) {
-      rank[s.nombre] = Math.min((Number(rank[s.nombre]) || 0) + 1, 20);
-      cambio = true;
-      const alt = todas.filter((a) => a.ref !== base + "#" + i).slice(0, MAX_ALT);
-      if (alt.length) stream.alternatives = alt;
-      kino.log("elegido " + i + " " + String(stream.url).slice(0, 150));
-      if (cambio) await guardarRank(rank);
-      return stream;
-    }
+  // Devuelve el primero que termine bien; null si todos fallan.
+  const primero = (promesas) => new Promise((res) => {
+    let n = promesas.length;
+    if (!n) { res(null); return; }
+    promesas.forEach((pr) => pr.then((v) => { if (v && !v.malo) res(v); }, () => {}).then(() => { if (--n === 0) res(null); }));
+  });
 
-    rank[s.nombre] = Math.max((Number(rank[s.nombre]) || 0) - 1, -20);
+  // Si la persona eligió un servidor, va solo; si no, los dos mejores se prueban a la vez.
+  const grupos = pedido >= 0 && orden[0] === pedido ? [[orden[0]], orden.slice(1, 3), orden.slice(3)] : [orden.slice(0, 2), orden.slice(2, 3), orden.slice(3)];
+  const rechazados = [];
+  let ganador = null;
+  for (const g of grupos) {
+    if (!g.length || muerto) continue;
+    if (Date.now() + 9000 > fin && ganador === null && g !== grupos[0]) { kino.log("sin tiempo para más servidores"); break; }
+    const trabajos = g.map((i) => intentar(i).then((r) => { if (r && r.malo) rechazados.push(r); return r; }));
+    ganador = await primero(trabajos);
+    if (ganador) break;
+  }
+
+  if (ganador) {
+    rank[ganador.s.nombre] = Math.min((Number(rank[ganador.s.nombre]) || 0) + 1, 20);
     cambio = true;
+    const alt = todas.filter((a) => a.ref !== base + "#" + ganador.i).slice(0, MAX_ALT);
+    if (alt.length) ganador.stream.alternatives = alt;
+    kino.log("elegido " + ganador.i + " " + sinQuery(ganador.stream.url).slice(0, 150));
+    await guardarRank(rank);
+    return ganador.stream;
+  }
+
+  // Último recurso: si todos los enlaces fallaron la revisión, se entrega el primero igual (como antes).
+  if (rechazados.length) {
+    const r = rechazados[0];
+    kino.log("ningún enlace pasó la revisión: entrego el de " + r.s.nombre);
+    const alt = todas.filter((a) => a.ref !== base + "#" + r.i).slice(0, MAX_ALT);
+    if (alt.length) r.stream.alternatives = alt;
+    if (cambio) await guardarRank(rank);
+    return r.stream;
   }
 
   if (cambio) await guardarRank(rank);
@@ -696,4 +753,3 @@ export async function resolve(ref) {
     userMessage: t("No se pudo abrir el video. Prueba otro servidor.", "The video would not open. Try another server.")
   });
 }
-

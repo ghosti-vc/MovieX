@@ -1,674 +1,873 @@
-/// <reference path="./kino.d.ts" />
-// Tu servidor -- a Kino plugin for a media server at home (Jellyfin, Emby, a NAS...), and the demo
-// plugin of the whole SDK: every feature a server of your own can use, up to apiVersion 7 (Kino 0.9.51),
-// is here, each one exercised by a title of the bundled reference server (README.md, "Every feature,
-// and where it is"). What is deliberately left out, and why, is in README.md, "What this plugin does
-// not use".
-//
-// The person types the server's address, user and password in its tab in Ajustes; the address (and
-// the other addresses of the same server they list) becomes an allowed host for this install only (the
-// manifest declares no host of its own: `"hosts": []`), so `http://` and a LAN address are both fine
-// here -- that would be refused for any host a plugin declares in its manifest. A loopback address
-// (127.0.0.1) is refused even here: on a phone it would mean the phone itself, never a real server.
-//
-// Run a real server to try this against: `node server.mjs` (see README.md), then, from your
-// computer's own LAN address (not 127.0.0.1 -- see above):
-//   node sdk/run.mjs . --config server=http://192.168.1.10:8096 --config user=ana --config password=s3cr3t search prueba
+// PelisJuanita para Kino. Solo películas y series.
+// Token: sha256(cert:paquete::seed:minutoEpoch).minutoEpoch
+// Servidores: base64(base64) -> AES-256-CBC (llave e IV fijos del sitio) -> JSON
 
-const VERSION = "1.5.0";
-const HLS = "application/vnd.apple.mpegurl";
+const VERSION_PLUGIN = "1.1.7";
 
-const trimSlash = (u) => String(u).replace(/\/+$/, "");
-const base = () => trimSlash(kino.config.get("server") || "");
-const enc = encodeURIComponent;
+const BASE = "https://pelisjuanita.com/tv/app";
+const ORIGEN = "https://pelisjuanita.com";
+const CERT = "9381e4d77c1d42a3d02472331249bed8e76a8df6af7082214ea8fcfc30aa653d";
+const PKG  = "com.pelisjuanita.app";
+const VK   = "TuClaveSecretaSuperSeguraParaServidores2026!#".slice(0, 32);
+const KK   = "1234567890123456";
+const UA   = "Mozilla/5.0 (Linux; Android 14; Pixel 8 Pro) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/121.0.0.0 Mobile Safari/537.36";
+const HDR  = { "User-Agent": UA, Accept: "application/json" };
+const SEED_TTL = 3600000;
+const MAX_ALT  = 8;
+const ESPERA_FALLO = 600000;
+const SOCIAL   = "kinotvapp/kino-social";
+const SHEET    = "compartir";
 
-// The other addresses of the SAME server (the `list` setting "addresses": its LAN address and its public
-// name, say). Each `url` field is an allowed host too. Used three ways: the API falls back to them when
-// the main address does not answer (`reach`), every file gets them as labelled copies (`withAddresses`),
-// and the signed video as `alternateHosts` (`signedStream`).
-const addresses = () =>
-  (kino.config.get("addresses") || []).map((a) => ({ url: trimSlash(a.url), label: (a.label || "").trim() || new URL(a.url).host }));
+const BUENOS = /vimeus|vimeos|callistanise|vidhide|voe\.sx|streamtape|hglink|hanerix/i;
+const MALOS  = /waaw|filemoon|bysesukior|seriesplayer|savefiles|morencius/i;
 
-// Everything cached in kino.storage belongs to one user on one server: storage survives a change
-// in Configurar, so a key without them would hand the old server's answers to the new one.
-const scope = () => kino.config.get("user") + "@" + base();
+const GEN = {
+  accion: "accion", "acción": "accion", comedia: "comedia", drama: "drama",
+  terror: "terror", miedo: "terror", animacion: "animacion", "animación": "animacion",
+  anime: "anime", documental: "documental", documentales: "documentales",
+  romance: "romance", "ciencia ficcion": "ciencia-ficcion", "ciencia ficción": "ciencia-ficcion",
+  thriller: "suspenso", suspenso: "suspenso", intriga: "suspenso",
+  infantil: "infantil", familia: "familia", musica: "musical", "música": "musical",
+  musical: "musical", deportes: "deportes", deportivo: "deportivo",
+  guerra: "belica", belica: "belica", "bélica": "belica", western: "western",
+  misterio: "misterio", fantasia: "fantasia", "fantasía": "fantasia",
+  crimen: "crimen", policial: "crimen", aventura: "aventura", historia: "historia",
+  biografia: "biografia", "biografía": "biografia", reality: "reality",
+  clasicos: "clasicos", "clásicos": "clasicos", noticias: "noticias",
+  entretenimiento: "entretenimiento", shonen: "shonen", isekai: "isekai",
+  mecha: "mecha", escolar: "escolar"
+};
 
-// The token does NOT change when only the password changes for the same user@server -- a
-// still-valid token keeps working, exactly like a real session would, until the server rejects it.
-const tokenKey = () => "token:" + scope();
+let cache = { filas: null, mapa: null, detalle: null, error: null };
 
-// Who is asking, the way a Jellyfin client says it: Kino's version and language, this plugin's version, and
-// a random id for this install (kino.crypto.uuid, kept in kino.storage: per device, never in a setting --
-// settings travel to the person's other devices). Headers only, so the Node kit's recordings still match.
-function clientHeaders() {
-  let id = kino.storage.get("client-id");
-  if (!id) kino.storage.set("client-id", (id = kino.crypto.uuid()));
-  return {
-    "X-Client": `Kino/${kino.appVersion} own-server/${VERSION} api/${kino.apiVersion}`,
-    "X-Client-Id": id,
-    "Accept-Language": kino.lang,
-  };
-}
+function enc(v) { return encodeURIComponent(String(v)); }
+function en(ctx) { return String((ctx && ctx.lang) || kino.lang || "").startsWith("en"); }
+function t(es, ingles, ctx) { return en(ctx) ? ingles : es; }
+function idSeguro(s) { return String(s || "").replace(/[^A-Za-z0-9._~-]/g, "-").slice(0, 110) || "x"; }
 
-// One request, to the main address and, when it does not answer at all (network or timeout), to the other
-// addresses in order. A fallback is a degraded result even though the call works: kino.log.report tells
-// Kino's error tracker (the manifest declares `"telemetry": true`), at most once an hour per area.
-async function reach(path, init = {}) {
-  const options = { ...init, headers: { ...clientHeaders(), ...init.headers } };
+/* ---------- token ---------- */
+
+async function seed() {
+  const guardado = await kino.storage.get("seed");
+  const cuando = Number(await kino.storage.get("seed_at")) || 0;
+  if (guardado && Date.now() - cuando < SEED_TTL) return guardado;
+  let s = "pj_sec_seed_2026_init";
   try {
-    return await kino.fetch(base() + path, options);
-  } catch (e) {
-    if (e.code !== "network" && e.code !== "timeout") throw e;
-    const others = addresses();
-    for (let i = 0; i < others.length; i++) {
-      try {
-        const r = await kino.fetch(others[i].url + path, options);
-        kino.log.report("own_server:address", "main_unreachable", "fallback=" + (i + 1));
-        return r;
-      } catch (again) {
-        if (again.code !== "network" && again.code !== "timeout") throw again;
-      }
+    const r = await kino.fetch(BASE + "/version.php", { headers: HDR, timeoutMs: 12000 });
+    if (r.ok) {
+      const j = r.json();
+      if (j && j.sec_seed) s = String(j.sec_seed);
     }
-    throw e;
-  }
+  } catch (e) {}
+  await kino.storage.set("seed", s);
+  await kino.storage.set("seed_at", String(Date.now()));
+  return s;
 }
 
 async function token() {
-  await null;
-  const saved = kino.storage.get(tokenKey());
-  if (saved) return saved;
-  const r = await reach("/auth", {
-    method: "POST",
-    body: { json: { user: kino.config.get("user"), password: kino.config.get("password") } },
-  });
-  if (r.status === 401) throw kino.error("auth_required", "usuario o contraseña incorrectos");
-  if (!r.ok) throw kino.error("unavailable", "el servidor respondió " + r.status);
-  const t = r.json().token;
-  kino.storage.set(tokenKey(), t);
-  return t;
+  const s = await seed();
+  const min = Math.floor(Date.now() / 60000);
+  const h = await kino.crypto.hash("sha256", CERT + ":" + PKG + "::" + s + ":" + min);
+  return "app_version=8&pj_token=" + enc(h + "." + min);
 }
 
-// Every request goes through here. A token invalidated server-side (expired, revoked, or a stale one
-// from before a real password change) is forgotten and the request tried once more with a fresh login.
-// A 429 that asks to wait at most 3 s is waited out once with kino.sleep (the wait counts inside the
-// call's own time limit). Every other failure becomes one of Kino's typed errors.
-async function api(path, { method = "GET", body, headers = {}, timeoutMs } = {}) {
-  const send = async () => reach(path, { method, body, timeoutMs, headers: { ...headers, "X-Token": await token() } });
-  let r = await send();
-  if (r.status === 401) {
-    kino.storage.remove(tokenKey());
-    r = await send();
-  }
-  const wait = Number(r.headers["retry-after"]);
-  if (r.status === 429 && wait > 0 && wait <= 3) {
-    await kino.sleep(wait * 1000);
-    r = await send();
-  }
-  if (r.status === 401) { kino.storage.remove(tokenKey()); throw kino.error("auth_required", "la sesión venció"); }
-  if (r.status === 400 || r.status === 404) throw kino.error("not_found", "el servidor respondió " + r.status);
-  if (r.status === 429) throw kino.error("rate_limited");
-  // Kino words the other codes itself; this one says more, as "Mensaje de Tu servidor: …" (kino.error's userMessage).
-  if (r.status === 451) throw kino.error("geo_blocked", "el servidor respondió 451", { userMessage: "Tu servidor no deja ver este título desde esta red." });
-  if (!r.ok) throw kino.error("unavailable", "el servidor respondió " + r.status);
-  return r.status === 204 ? null : r.json();
-}
-
-// Artwork lives on the same typed server, so `http` and a LAN address are fine here too. Posters
-// are 2:3 (the cards), backdrops 16:9 (the info page's background, and each episode's still), the
-// logo a clear-logo on a transparent background (meta's `logo`).
-const art = (shape, id) => base() + "/img/" + shape + "/" + enc(id) + ".png";
-const poster = (id) => art("poster", id);
-const backdrop = (id) => art("backdrop", id);
-
-// `kind` comes from the server: "movie", "series" (one season of a show) or "live" (apiVersion 2).
-// `ids` only when the server knows them: Kino then matches the title with TMDB and fills in its
-// info page (cast, director, tagline...). `adult: true` (apiVersion 6) keeps it behind the person's 18+ code.
-const item = (x) => ({
-  id: x.id,
-  ref: x.id,
-  title: x.title,
-  kind: x.kind,
-  year: x.year,
-  poster: poster(x.id),
-  backdrop: backdrop(x.id),
-  overview: x.overview,
-  genres: x.genres ? x.genres.slice(0, 5) : undefined,
-  rating: x.rating,
-  runtimeMinutes: x.kind === "live" ? undefined : x.runtime,
-  badges: x.badges,
-  quality: x.quality,
-  lang: x.lang,
-  ids: x.tmdb || x.imdb ? { tmdb: x.tmdb, imdb: x.imdb } : undefined,
-  adult: x.adult || undefined,
-});
-
-// A browse ref (a Home or section row, a Categorías tile) as the server's filter: a kind, or "genre:<id>".
-function refFilter(ref) {
-  if (ref === "movie" || ref === "series" || ref === "live") return "kind=" + ref;
-  const genre = /^genre:([a-z0-9-]+)$/.exec(ref);
-  return genre ? "genre=" + genre[1] : null;
-}
-
-// Home rows, one per kind; each row's ref is the kind, which browse() pages through. `genre` lines the
-// rows up with other plugins' in Categorías and the En vivo filter (the live row leaves it to Kino's guess).
-const ROWS = [
-  { id: "novedades", title: "Novedades", kind: "movie", genre: "peliculas" },
-  { id: "series", title: "Series", kind: "series", genre: "series" },
-  { id: "en-vivo", title: "En vivo", kind: "live" },
-];
-
-// Home asks the server three times; the answer is kept with a storage TTL the person picks ("Revisar lo
-// nuevo", a `select` setting), so opening Kino again right away costs no request. An expired entry reads
-// as null by itself. A copy without TTL ("home-last:") is the fallback when the server is down.
-export async function home() {
-  const key = "home:" + scope();
-  const cached = kino.storage.get(key);
-  if (cached) return JSON.parse(cached);
-  let rows;
-  try {
-    rows = [];
-    for (const row of ROWS) {
-      const p = await api("/items?limit=10&kind=" + row.kind);
-      if (p.items.length) rows.push({ id: row.id, title: row.title, ref: row.kind, genre: row.genre, items: p.items.map(item) });
+async function api(ruta, extra) {
+  await kino.sleep(0);
+  for (let i = 0; i < 2; i++) {
+    const url = BASE + "/" + ruta + (extra ? "&" + extra : "") + "&" + (await token());
+    const r = await kino.fetch(url, { headers: HDR, timeoutMs: 12000 });
+    if (r.status === 403) {
+      await kino.storage.set("seed", "");
+      await kino.storage.set("seed_at", "0");
+      continue;
     }
-  } catch (e) {
-    const last = kino.storage.get("home-last:" + scope());
-    if (!last || !["unavailable", "network", "timeout"].includes(e.code)) throw e;
-    kino.log.report("own_server:home", "stale_rows", e.code);
-    return JSON.parse(last);
+    if (!r.ok) throw kino.error("unavailable", ruta + " " + r.status);
+    return r.json();
   }
-  const minutes = Number(kino.config.get("homeTtl")) || 15;
-  kino.storage.set(key, JSON.stringify(rows), { ttlMs: minutes * 60 * 1000 });
-  kino.storage.set("home-last:" + scope(), JSON.stringify(rows));
-  return rows;
+  throw kino.error("auth_required", "token");
 }
 
-export async function browse(ref, cursor) {
-  const filter = refFilter(ref);
-  if (!filter) throw kino.error("not_found", "fila desconocida");
-  const p = await api("/items?limit=10&" + filter + (cursor ? "&cursor=" + enc(cursor) : ""));
-  return { items: p.items.map(item), next: p.next || undefined };
+/* ---------- utilidades ---------- */
+
+function poster(p) {
+  if (!p) return undefined;
+  const s = String(p).trim();
+  if (!s) return undefined;
+  if (/^https?:\/\//i.test(s)) return s;
+  return ORIGEN + (s.charAt(0) === "/" ? s : "/" + s);
 }
 
-// The server matches ANY word of the query, so "Serie de prueba" also brings "Video de prueba 1".
-// kino.rank turns that into a title search: ask with the title's head, drop the stray-word hits,
-// best match first -- trying every form of the title Kino knows. `type` is only a hint: the kind it
-// names goes first, nothing is dropped for it. The answer is a Page: its `next` gets "Ver más resultados".
-// With `within` (the `scopedSearch` capability) the person is searching inside one of this plugin's
-// "Ver más" pages: the server searches that row's kind or genre only; null for a ref it cannot search.
-export async function search(query) {
-  if (query.within !== undefined) {
-    const filter = refFilter(query.within);
-    if (!filter) return null;
-    const p = await api("/items?limit=50&" + filter + "&q=" + enc(query.q) + (query.cursor ? "&cursor=" + enc(query.cursor) : ""));
-    return { items: kino.rank.filterRelevant(p.items, query.q).map(item), next: p.next || undefined };
+function generos(txt) {
+  if (!txt) return undefined;
+  const out = [];
+  for (const g of String(txt).split(/[,/|]/)) {
+    const k = GEN[g.trim().toLowerCase()];
+    if (k && out.indexOf(k) < 0 && out.length < 5) out.push(k);
   }
-  if (!query.q.trim()) return [];
-  const titles = [query.q, query.originalTitle, ...(query.altTitles || [])].filter(Boolean);
-  const p = await api("/items?limit=50&q=" + enc(kino.rank.shortQuery(query.q)) + (query.cursor ? "&cursor=" + enc(query.cursor) : ""));
-  const best = kino.rank.sortBySimilarity(kino.rank.filterRelevant(p.items, titles), titles);
-  const wanted = query.type === "movie" || query.type === "series" ? query.type : null;
-  const ordered = wanted ? [...best.filter((x) => x.kind === wanted), ...best.filter((x) => x.kind !== wanted)] : best;
-  return { items: ordered.map(item), next: p.next || undefined };
+  return out.length ? out : undefined;
 }
 
-// Each season is its own title on this server, so the answer lists every season of the show in
-// `seasons` (the one being answered marked `current`): Kino shows them as chips and calls
-// episodes() again with the chosen season's ref.
-export async function episodes(ref) {
-  const x = await api("/items/" + enc(ref));
-  if (x.kind !== "series") throw kino.error("not_found");
-  return {
-    series: { title: x.show.title, overview: x.show.overview, poster: poster(x.id), backdrop: backdrop(x.id), genres: x.genres, year: x.year },
-    episodes: x.episodes.map((e) => ({
-      season: x.season, number: e.number, ref: e.id, title: e.title, still: backdrop(e.id),
-      overview: e.overview, airDate: e.airDate, runtimeMinutes: e.runtime,
-    })),
-    seasons: x.seasons.map((s) => ({
-      id: s.id,
-      ref: s.id,
-      title: "Temporada " + s.number,
-      number: s.number,
-      current: s.id === x.id,
-    })),
-  };
-}
-
-// Movies and episodes are progressive mp4 files, so with `download` declared Kino can save them;
-// the live channels are HLS and play as live (never downloadable). A movie with a separate audio
-// file gets it as an `audioTracks` entry, merged by the player and picked in its audio menu; its
-// subtitles go in `subtitles`; its length in `durationMs` and, when the server knows where THIS file's
-// opening and ending are, `skip` ("Saltar intro" / "Saltar outro").
-// `options.retry` (apiVersion 6) comes only after the origin refused a signed stream: see signedStream.
-export async function resolve(ref, options) {
-  // An entry of the list declared with `resolve: true` (liveCategories): its link needs the token.
-  if (/\/channels\/[^/]+\/play$/.test(ref)) return resolveListEntry(ref);
-  // A lazy copy's own ref ("<title>|<copy>", see below): Kino asks for it only when the person picks that
-  // copy in the player's Servidor menu, the fallback reaches it or a download's copy choice does.
-  if (ref.includes("|")) return resolveCopy(ref);
-  const retry = options && options.retry;
-  if (retry) kino.log("resolve: retry", retry.reason, retry.attempt, retry.status || "-");
-  const x = await api("/items/" + enc(ref) + (retry ? "?fresh=1" : ""));
-  if (x.kind === "live") return { url: base() + x.stream, mime: HLS, headers: agentHeaders() };
-  if (x.hls) return signedStream(x);
-  const path = x.stream + (kino.config.get("hd") ? "?quality=hd" : "");
-  const stream = {
-    url: base() + path,
-    mime: "video/mp4",
-    // The token is short-lived server-side (see server.mjs); resolve again once it's stale.
-    expiresInSeconds: 600,
-  };
-  if (x.durationMs) stream.durationMs = x.durationMs;
-  if (x.skip) stream.skip = x.skip;
-  if (x.subtitles && x.subtitles.length) {
-    stream.subtitles = x.subtitles.map((s) => ({ lang: s.lang, url: base() + s.file, format: s.format }));
+function generoFila(cat) {
+  const c = String(cat || "").toLowerCase();
+  const exacto = GEN[c.trim()];
+  if (exacto) return exacto;
+  for (const k in GEN) {
+    if (k.length > 3 && c.indexOf(k) >= 0) return GEN[k];
   }
-  if (x.audio && x.audio.length) {
-    stream.audioTracks = x.audio.map((a) => ({ lang: a.lang, label: a.label, url: base() + a.stream }));
+  if (c.indexOf("serie") >= 0) return "series";
+  return "peliculas";
+}
+
+function item(d) {
+  const serie = String(d.tipo || "").toUpperCase() === "SERIES";
+  const slug = String(d.slug || d.id || "");
+  if (!slug) return null;
+  const anio = String(d.fecha_estreno || d["año"] || "").slice(0, 4);
+  const it = {
+    id: (serie ? "s-" : "m-") + idSeguro(slug),
+    ref: (serie ? "s:" : "m:") + slug,
+    title: d.titulo || d.nombre || "Sin título",
+    kind: serie ? "series" : "movie",
+    poster: poster(d.img_frente || d.img_fondo),
+    plot: d.sinopsis || undefined,
+    genres: generos(d.genero),
+    ids: d.TMDbId ? { tmdb: Number(d.TMDbId) || undefined } : undefined
+  };
+  if (anio && Number(anio) > 1880) it.year = Number(anio);
+  if (d.es_adulto === 1 || d.es_adulto === "1") it.adult = true;
+  return it;
+}
+
+/* ---------- servidores ---------- */
+
+function nombreServidor(s, i) {
+  const a = String((s && s.server_name) || "").trim();
+  if (a && a.toLowerCase() !== "unknown") return a;
+  const b = String((s && s.ServerName) || "").trim();
+  if (b && b.toLowerCase() !== "unknown") return b;
+  const c = String((s && (s.nombre || s.name || s.label || s.titulo)) || "").trim();
+  return c || "Servidor " + (i + 1);
+}
+
+function urlServidor(s) {
+  if (typeof s === "string") return s.trim();
+  if (!s) return "";
+  const campos = ["url", "enlace", "link", "servidor", "embed", "file", "server_url", "iframe", "stream", "player"];
+  for (const k of campos) {
+    const v = s[k];
+    if (typeof v === "string" && v.trim()) return v.trim();
   }
-  if (x.copies && x.copies.length) return withCopies(ref, stream, x.copies);
-  return withAddresses(stream, path);
+  return "";
 }
 
-// The same file at the server's other addresses: labelled copies Kino moves to by itself, at the same
-// spot, when the main address stops answering mid-film (apiVersion 6 labels, in the player's Servidor menu).
-function withAddresses(stream, path) {
-  const others = addresses();
-  if (!others.length) return stream;
-  return {
-    ...stream,
-    label: "Dirección principal",
-    alternatives: others.slice(0, 8).map((a) => ({ label: a.label.slice(0, 48), url: a.url + path, mime: stream.mime })),
-  };
+function idiomaServidor(s) {
+  const v = String((s && (s.idioma || s.language || s.lang)) || "").trim();
+  return v;
 }
 
-// Labelled copies (apiVersion 6): the same video on several servers. The Stream carries its own `label`
-// and `alternatives`; the player lists them all, by label, in its Servidor menu. A copy whose stream the
-// title's answer already has is a plain `{ label, url }`; one that takes another request to find is a
-// lazy `{ label, ref }`: Kino calls resolve(ref) for it only when it is needed, so opening the title
-// never pays for it. The ref names that one copy ("<title>|<copy>") because it may be resolved minutes
-// after the title was.
-const copyLabel = (c) => c.lang + " · " + c.name;
-
-function withCopies(ref, stream, copies) {
-  const [first, ...rest] = copies;
-  return {
-    ...stream,
-    url: base() + first.stream,
-    label: copyLabel(first),
-    alternatives: rest.map((c) =>
-      c.stream
-        ? { label: copyLabel(c), url: base() + c.stream, mime: "video/mp4" }
-        : { label: copyLabel(c), ref: ref + "|" + c.id },
-    ),
-  };
-}
-
-// One copy on its own. Its own `alternatives` would be ignored (a copy never expands into more copies).
-async function resolveCopy(ref) {
-  const [id, copy] = ref.split("|");
+async function descifrarTexto(txt) {
+  const limpio = String(txt).replace(/\s+/g, "");
+  const intentos = [];
   try {
-    const c = await api("/items/" + enc(id) + "/copies/" + enc(copy));
-    return { url: base() + c.stream, mime: "video/mp4", expiresInSeconds: 600 };
-  } catch (e) {
-    if (e.code === "not_found") throw kino.error("not_found", "copia " + copy, { userMessage: "Esa copia ya no está en tu servidor; prueba con otra del menú Servidor." });
-    throw e;
+    const una = atob(limpio);
+    if (una) intentos.push(una);
+  } catch (e) {}
+  intentos.push(limpio);
+
+  let ultimo = null;
+  for (const data of intentos) {
+    try {
+      const plano = await kino.crypto.decrypt("aes-256-cbc", {
+        key: VK, iv: KK, data,
+        keyEncoding: "utf8", ivEncoding: "utf8",
+        inputEncoding: "base64", outputEncoding: "utf8"
+      });
+      let arr = null;
+      try {
+        const j = JSON.parse(plano);
+        if (Array.isArray(j)) arr = j;
+        else if (j && Array.isArray(j.servidores)) arr = j.servidores;
+        else if (j) arr = [j];
+      } catch (e) {
+        const urls = String(plano || "").match(/https?:\/\/[^\s"'<>\\]+/g) || [];
+        arr = urls.length ? urls : null;
+      }
+      if (arr && arr.length) return arr;
+    } catch (e) {
+      ultimo = e;
+    }
   }
+  if (ultimo) kino.log("descifrado: " + (ultimo.name || "") + " " + (ultimo.message || String(ultimo)));
+  throw kino.error("unavailable", "descifrado");
 }
 
-// Signing every request (apiVersion 6): this server wants each playlist and segment request of the
-// protected video to carry a signature that is only good for 30 s -- no URL token could last a whole
-// film. Kino plays the stream through its local proxy and calls sign() right before every request. What
-// sign() needs travels in `signContext` (it runs apart and cannot read kino.storage); the session id goes
-// as a plain header. `alternateHosts`: the other addresses of the same server (same scheme), which Kino
-// tries when the main one fails. If the server still refuses (409, or 401/403 twice), Kino calls
-// resolve(ref, { retry }) and the server is asked for a fresh session (`?fresh=1` above).
-function signedStream(x) {
-  const scheme = new URL(base()).protocol;
-  const hosts = addresses().filter((a) => new URL(a.url).protocol === scheme).map((a) => new URL(a.url).host);
-  return {
-    url: base() + x.hls,
-    mime: HLS,
-    headers: { "X-Session": x.session.id },
-    signing: "request",
-    signContext: JSON.stringify({ key: x.session.key }),
-    ...(hosts.length ? { alternateHosts: hosts.slice(0, 6) } : {}),
-  };
-}
-
-// Headers for ONE request of a signed stream, computed with kino.crypto only (1.5 s; no network, no
-// storage). `url` is always the address of the host being asked, so the path signed is the right one.
-export async function sign({ url, context }) {
-  const { key } = JSON.parse(context);
-  const time = String(Math.floor(Date.now() / 1000));
-  const path = new URL(url).pathname;
-  return { headers: { "X-Time": time, "X-Signature": kino.crypto.hmac("sha256", key, time + ":" + path) } };
-}
-
-// Some channels only answer a known player: the person can type the User-Agent Kino presents (Configurar ->
-// "User-Agent de los canales"). It goes to the player in all three shapes below -- `headers` on a Stream
-// (a `ref` channel's resolve() answer, an inline `stream`) and `streamHeaders` on a playlist -- and to
-// nothing else. Left empty, nothing is added and Kino sends its own.
-const agentHeaders = () => {
-  const agent = String(kino.config.get("userAgent") || "").trim();
-  return agent ? { "User-Agent": agent } : undefined;
-};
-
-// apiVersion 3's `channels`: Tu servidor's channels in Kino's own En vivo tab (phone tab, TV guide,
-// channel drawer), next to -- not instead of -- the "En vivo" Home row above. They show all three
-// shapes a plugin can give, mixed in one answer:
-//   Noticias  -- channels with a `ref`: Kino sends it to resolve() above when the person plays one
-//                (per-channel logic, fresh tokens...); the ref is the item id resolve() already knows;
-//   Deportes  -- channels with an inline `stream`: they play with no call to the plugin at all
-//                (the fastest zapping), checked by the same rules as resolve()'s answer; their `ref`
-//                is only the fallback;
-//   playlists -- M3U lists and an XMLTV guide that KINO downloads and parses itself (thousands of
-//                channels, no JS): their entries become categories named after their groups. The
-//                second one's links need the token, so it says `resolve: true` and each entry plays
-//                through resolve(<entry url>).
-// Each category and list carries a `genre`, so Kino's En vivo filter lines them up with other providers'.
-export async function liveCategories() {
-  const categories = await api("/channels/categories");
-  const t = await token();
-  return [
-    ...categories,
-    {
-      playlist: {
-        url: base() + "/lista.m3u",
-        format: "m3u",
-        // Sent with the list and guide downloads: this server wants its token there too.
-        headers: { "X-Token": t },
-        // Sent by the PLAYER with every channel of this list (apart from `headers` above: the token goes only to
-        // this server's list, never to the hosts the channels are on). An entry that names its own agent wins.
-        streamHeaders: agentHeaders(),
-        genre: "entretenimiento",
-        epg: { url: base() + "/guia.xml.gz", format: "xmltv" },
-        refreshHours: 1,
-        // Group titles never to show (the "Adultos" group is hidden by Kino whatever you say).
-        hideGroups: ["Compras"],
-      },
-    },
-    {
-      playlist: {
-        url: base() + "/lista-token.m3u",
-        format: "m3u",
-        headers: { "X-Token": t },
-        genre: "entretenimiento",
-        refreshHours: 24,
-        resolve: true,
-      },
-    },
-  ];
-}
-
-// A `resolve: true` list entry: the link is this server's /channels/<id>/play, which answers the stream only
-// with the token. Whatever address the list named, it is asked through the typed server.
-async function resolveListEntry(ref) {
-  const c = await api(new URL(ref).pathname);
-  return { url: base() + c.stream, mime: HLS, headers: agentHeaders() };
-}
-
-// One channel as Kino takes it: Deportes with an inline stream (and its ref as the fallback), the rest
-// with a ref. `categoryId` also marks a liveSearch hit's category.
-function channel(c) {
-  const out = { id: c.id, title: c.title, number: c.number, categoryId: c.categoryId, logo: poster(c.id), ref: c.id };
-  if (c.categoryId === "deportes") out.stream = { url: base() + "/live/" + c.id + ".m3u8", mime: HLS, headers: agentHeaders() };
+async function decifrar(txt) {
+  await kino.sleep(0);
+  if (!txt) return [];
+  let crudos = [];
+  if (Array.isArray(txt)) {
+    if (!txt.length) return [];
+    if (typeof txt[0] !== "string") crudos = txt;
+    else {
+      for (const s of txt) {
+        try { crudos.push(...(await descifrarTexto(s))); } catch (e) {}
+      }
+    }
+  } else if (typeof txt === "string") {
+    crudos = await descifrarTexto(txt);
+  } else if (typeof txt === "object") {
+    crudos = [txt];
+  }
+  const out = [];
+  for (let i = 0; i < crudos.length; i++) {
+    const url = urlServidor(crudos[i]);
+    if (!url) continue;
+    const n = { nombre: nombreServidor(crudos[i], i), url };
+    const id = idiomaServidor(crudos[i]);
+    if (id) n.idioma = id;
+    out.push(n);
+  }
   return out;
 }
 
-// Paged two at a time, the way a big catalog would be: Kino follows `next` (10 pages at first, 5 more as
-// the person scrolls).
-export async function liveChannels({ categoryId, cursor }) {
-  const page = await api("/channels?limit=2&category=" + enc(categoryId) + (cursor ? "&cursor=" + enc(cursor) : ""));
-  return { items: page.items.map(channel), next: page.next || null };
+function esDirecto(url) {
+  return /\.(m3u8|mp4|mkv|webm|m4v|mov)(\?|$)/i.test(url);
 }
 
-// En vivo's search, while some channels were never listed (a category not opened yet, a page left).
-export async function liveSearch({ query }) {
-  const page = await api("/channels/search?q=" + enc(query));
-  return { items: page.items.map(channel) };
+function esM3u8(url) {
+  return /\.m3u8(\?|$)/i.test(url);
 }
 
-// Optional: a guide for the channels above (the playlist's comes from its XMLTV file). Kino asks for
-// at most 50 ids and a window of at most 24 hours, and keeps what falls inside it.
-export async function guide({ channelIds, from, to }) {
-  return api("/channels/guide?ids=" + enc(channelIds.join(",")) + "&from=" + from + "&to=" + to);
+function esHls(url) {
+  return esM3u8(url) || /\/hls\d*\//i.test(url) || /\/playlist/i.test(url) || /\/manifest/i.test(url) || /\.txt(\?|$)/i.test(url);
 }
 
-// ---------- apiVersion 6: a section of its own, Categorías tiles, moving saved titles, describing titles ----------
+function mimeDe(url, dado) {
+  if (esHls(url)) return "application/x-mpegURL";
+  if (/\.mp4(\?|$)/i.test(url)) return "video/mp4";
+  if (/\.mkv(\?|$)/i.test(url)) return "video/x-matroska";
+  if (/\.webm(\?|$)/i.test(url)) return "video/webm";
+  if (dado) return dado;
+  return "video/mp4";
+}
 
-// The manifest's `"section": { "label": "Tu servidor" }`: a chip atop Inicio on the phone, an entry in the TV
-// sidebar, painted with the manifest's `theme`. One answer per tab; rows are Home rows (same checks).
-const TABS = [{ id: "peliculas", label: "Películas" }, { id: "series", label: "Series" }, { id: "en-vivo", label: "En vivo" }];
+function esBasura(url) {
+  return /imasdk|ads-twitter|doubleclick|google-analytics|jwpltx|googletag|pubads|prebid|\/vast|banner|pixel|analytics/i.test(url);
+}
 
-export async function section({ tab }) {
-  const chosen = TABS.some((t) => t.id === tab) ? tab : TABS[0].id;
-  const rows = [];
-  let hero;
-  if (chosen === "peliculas") {
-    const movies = (await api("/items?limit=20&kind=movie")).items;
-    const featured = movies.find((x) => x.overview && !x.adult);
-    if (featured) hero = { title: featured.title, image: backdrop(featured.id), text: featured.overview.slice(0, 300) };
-    rows.push({ id: "peliculas-todas", title: "Todas las películas", ref: "movie", genre: "peliculas", items: movies.map(item) });
-    for (const g of await api("/genres")) {
-      if (g.adult) continue;
-      const p = await api("/items?limit=10&kind=movie&genre=" + enc(g.id));
-      if (p.items.length) rows.push({ id: "genero-" + g.id, title: g.title, ref: "genre:" + g.id, items: p.items.map(item) });
-    }
-  } else {
-    const kind = chosen === "series" ? "series" : "live";
-    const p = await api("/items?limit=20&kind=" + kind);
-    rows.push({ id: chosen + "-todo", title: chosen === "series" ? "Todas las series" : "Canales", ref: kind, genre: chosen === "series" ? "series" : undefined, items: p.items.map(item) });
+function limpiarHeaders(h) {
+  if (!h) return undefined;
+  const out = {};
+  for (const k of ["Referer", "Origin", "User-Agent", "Cookie", "Accept", "Accept-Language"]) {
+    if (typeof h[k] === "string" && h[k]) out[k] = h[k];
   }
-  return { tabs: TABS, tab: chosen, hero, rows };
+  return Object.keys(out).length ? out : undefined;
 }
 
-// Tiles of Kino's Categorías (needs `browse`): one per genre of the server, each opening browse("genre:<id>").
-// An 18+ genre is marked `adult` and shows only while the person's 18+ code is unlocked.
-export async function categories() {
-  const genres = await api("/genres");
-  return genres.map((g) => ({ id: "genero-" + g.id, title: g.title, ref: "genre:" + g.id, art: backdrop(g.art), adult: g.adult || undefined }));
+function puntosDe(r, nombre) {
+  const v = r[nombre];
+  if (typeof v === "number") return v;
+  return (v && Number(v.p)) || 0;
 }
 
-// `migrate`: Kino offers, in the background, every saved value no source can open any more (a library title,
-// its chapters, a live favorite or recent). The server keeps the ids it gave its titles before (a library
-// rebuilt on a real server changes them): read once and kept an hour, so the many calls cost one request.
-// null = not ours, remembered by Kino until this plugin's next version.
-async function movedTable() {
-  const key = "moved:" + scope();
-  const cached = kino.storage.get(key);
-  if (cached) return JSON.parse(cached);
-  const moved = await api("/moved");
-  kino.storage.set(key, JSON.stringify(moved), { ttlMs: 60 * 60 * 1000 });
-  return moved;
+function falloDe(r, nombre) {
+  const v = r[nombre];
+  return (v && Number(v.f)) || 0;
 }
 
-export async function migrate(input) {
-  const moved = await movedTable();
-  if (input.kind === "title") {
-    const t = moved.titles[input.ref];
-    return t ? { kind: t.kind, id: t.id, ref: t.id } : null;
-  }
-  if (input.kind === "chapter") {
-    const e = moved.episodes[input.ref];
-    return e ? { kind: "episode", ref: e.id, season: e.season, number: e.number } : null;
-  }
-  if (input.kind === "live") {
-    const code = moved.channels[input.code];
-    return code ? { kind: "live", code } : null;
-  }
-  return null;
-}
-
-// `meta`: Kino asks it to fill what TMDB left empty on the info page of a title ANY source listed, when the
-// server has that title (by its ids). From Kino 0.9.51 also a clear-logo shown instead of the name, other
-// sites' ratings next to the page's score, and a cast when TMDB has none. null = not in this library.
-export async function meta({ type, ids }) {
-  if (!ids.imdb && !ids.tmdb) return null;
-  let m;
+async function cargarRank() {
   try {
-    m = await api("/meta?type=" + enc(type) + (ids.imdb ? "&imdb=" + enc(ids.imdb) : "") + (ids.tmdb ? "&tmdb=" + ids.tmdb : ""));
+    const s = await kino.storage.get("rank");
+    return s ? JSON.parse(s) : {};
   } catch (e) {
-    if (e.code === "not_found") return null;
-    throw e;
+    return {};
   }
+}
+
+async function guardarRank(r) {
+  try {
+    const claves = Object.keys(r);
+    if (claves.length > 60) {
+      claves.sort((a, b) => puntosDe(r, b) - puntosDe(r, a));
+      const podado = {};
+      for (const k of claves.slice(0, 60)) podado[k] = r[k];
+      r = podado;
+    }
+    await kino.storage.set("rank", JSON.stringify(r));
+  } catch (e) {}
+}
+
+function prioridad(nombre, url) {
+  const txt = String(nombre || "") + " " + String(url || "");
+  let p = 0;
+  if (esM3u8(url)) p += 4;
+  else if (esHls(url)) p += 2;
+  else if (esDirecto(url)) p += 1;
+  if (BUENOS.test(txt)) p += 2;
+  if (MALOS.test(txt)) p -= 3;
+  return p;
+}
+
+function puntajeDe(rank, nombre, url) {
+  let p = prioridad(nombre, url) + puntosDe(rank, nombre);
+  const f = falloDe(rank, nombre);
+  if (f && Date.now() - f < ESPERA_FALLO) p -= 6;
+  return p;
+}
+
+function recolectar(r, out, hondura) {
+  if (!r || (hondura || 0) > 4) return;
+  if (typeof r === "string") {
+    if (/^https?:\/\//i.test(r)) out.push({ url: r });
+    return;
+  }
+  if (Array.isArray(r)) {
+    for (const x of r) recolectar(x, out, (hondura || 0) + 1);
+    return;
+  }
+  if (typeof r !== "object") return;
+  if (typeof r.url === "string" && r.url) {
+    out.push({ url: r.url, headers: r.headers, mime: r.mime });
+  }
+  for (const k of ["urls", "media", "items", "requests", "streams", "sources", "data"]) {
+    if (r[k]) recolectar(r[k], out, (hondura || 0) + 1);
+  }
+}
+
+async function capturar(url) {
+  await kino.sleep(0);
+  const r = await kino.browser.capture(url, {
+    captureAll: kino.browser.captureAll === true,
+    timeoutMs: 7000
+  });
+  try { kino.log("cruda " + JSON.stringify(r).slice(0, 260)); } catch (e) {}
+
+  const cands = [];
+  recolectar(r, cands, 0);
+
+  const vistos = {};
+  const buenos = [];
+  for (const c of cands) {
+    if (!c.url || vistos[c.url]) continue;
+    vistos[c.url] = true;
+    if (esBasura(c.url)) continue;
+    kino.log("cand " + String(c.url).slice(0, 150));
+    buenos.push(c);
+  }
+  if (!buenos.length) return null;
+  const pref =
+    buenos.find((c) => esM3u8(c.url)) ||
+    buenos.find((c) => esHls(c.url)) ||
+    buenos.find((c) => esDirecto(c.url));
+  return pref || buenos[0];
+}
+
+/* ---------- catálogo ---------- */
+
+export async function home() {
+  await kino.sleep(0);
+  const j = await api("home.php?q=&pagina=1");
+  const filas = [];
+  let n = 0;
+  for (const sec of (j && j.sections) || []) {
+    const items = [];
+    for (const d of sec.data || []) {
+      if (String(d.tipo || "").toUpperCase() === "TV") continue;
+      const it = item(d);
+      if (!it) continue;
+      items.push(it);
+      if (items.length >= 60) break;
+    }
+    if (!items.length) continue;
+    n++;
+    filas.push({
+      id: "fila-" + n + "-" + idSeguro(sec.categoria || "x").slice(0, 30),
+      title: sec.categoria || "Fila " + n,
+      genre: generoFila(sec.categoria),
+      items
+    });
+    if (filas.length >= 20) break;
+  }
+  return filas;
+}
+
+export async function search({ query, cursor }) {
+  await kino.sleep(0);
+  const q = String(query || "").trim();
+  if (!q) return { items: [] };
+  const pag = Number(cursor) || 1;
+  const j = await api("buscar.php?q=" + enc(q) + "&pagina=" + pag);
+  const items = [];
+  for (const d of (j && j.datos) || []) {
+    const it = item(d);
+    if (!it) continue;
+    items.push(it);
+    if (items.length >= 100) break;
+  }
+  const total = Number(j && j.total_paginas) || 1;
+  const out = { items };
+  if (pag < total && items.length) out.next = String(pag + 1);
+  return out;
+}
+
+export async function episodes(ref) {
+  await kino.sleep(0);
+  const slug = String(ref || "").split(":")[1];
+  if (!slug) return { episodes: [] };
+  const det = await api("series.php?slug=" + enc(slug));
+  const d = (det && det.datos) || det || {};
+  const n = Number(d.temporadas) || 1;
+  const out = [];
+  for (let t = 1; t <= Math.min(n, 30); t++) {
+    const j = await api("series.php?slug=" + enc(slug) + "&t=" + t);
+    const eps = (j && (j.episodios || (j.datos && j.datos.episodios))) || [];
+    let pos = 0;
+    for (const e of eps) {
+      pos++;
+      const num = Math.min(Math.max(Number(e.numero || e.episodio || pos) || pos, 1), 99999);
+      out.push({
+        season: t,
+        number: num,
+        ref: "s:" + slug + ":" + t + ":" + num,
+        title: e.titulo || undefined
+      });
+      if (out.length >= 5000) return { episodes: out };
+    }
+  }
+  return { episodes: out };
+}
+
+/* ---------- reproducción ---------- */
+
+async function detalle(ref) {
+  const p = String(ref || "").split(":");
+  if (p[0] === "m" && p[1]) return api("movies.php?slug=" + enc(p[1]));
+  if (p[0] === "s" && p[1]) {
+    if (p[3]) return api("series.php?slug=" + enc(p[1]) + "&t=" + enc(p[2]) + "&e=" + enc(p[3]));
+    return api("series.php?slug=" + enc(p[1]));
+  }
+  throw kino.error("not_found", "ref");
+}
+
+export async function prepare(ref) {
+  await kino.sleep(0);
+  const base = String(ref || "").split("#")[0];
+  try { await detalle(base); } catch (e) {}
+  return true;
+}
+
+export async function resolve(ref) {
+  await kino.sleep(0);
+  const partes = String(ref || "").split("#");
+  const base = partes[0];
+  const pedido = Number(partes[1]) || 0;
+  kino.log("resolve v" + VERSION_PLUGIN + " pedido=" + pedido + " ref=" + base);
+
+  const det = await detalle(base);
+  const d = (det && (det.datos || det)) || {};
+  const lista = await decifrar(d.servidores);
+  kino.log("servidores " + lista.length);
+  if (!lista.length) {
+    throw kino.error("unavailable", "sin servidores", {
+      userMessage: t("No hay ningún servidor disponible para este título.", "There is no server available for this title.")
+    });
+  }
+
+  const rank = await cargarRank();
+
+  const etiqueta = (s) => s.idioma ? s.nombre + " (" + s.idioma + ")" : s.nombre;
+  const todas = [];
+  for (let i = 0; i < lista.length; i++) {
+    todas.push({ i, label: etiqueta(lista[i]), ref: base + "#" + i });
+  }
+  todas.sort((a, b) => puntajeDe(rank, lista[b.i].nombre, lista[b.i].url) - puntajeDe(rank, lista[a.i].nombre, lista[a.i].url));
+
+  const orden = [];
+  if (pedido > 0 && lista[pedido]) orden.push(pedido);
+  for (const t of todas) {
+    if (t.i === pedido) continue;
+    if (orden.length >= 3) break;
+    orden.push(t.i);
+  }
+
+  const limite = Date.now() + 20000;
+  let muerto = false;
+
+  for (const i of orden) {
+    if (muerto || Date.now() > limite) break;
+    const s = lista[i];
+    if (!s || !s.url) continue;
+    kino.log("intento " + i + " " + s.nombre);
+
+    let stream = null;
+    if (esDirecto(s.url) || esHls(s.url)) {
+      stream = { url: s.url, mime: mimeDe(s.url) };
+    } else {
+      try {
+        const cap = await capturar(s.url);
+        if (cap) {
+          stream = { url: cap.url, mime: mimeDe(cap.url, cap.mime) };
+          const h = limpiarHeaders(cap.headers);
+          if (h) stream.headers = h;
+        }
+      } catch (e) {
+        const cod = String((e && (e.code || e.message)) || "");
+        kino.log("fallo " + i + ": " + cod);
+        if (cod.indexOf("not_allowed") >= 0) muerto = true;
+      }
+    }
+
+    if (stream) {
+      rank[s.nombre] = { p: Math.min(puntosDe(rank, s.nombre) + 1, 20), f: 0 };
+      await guardarRank(rank);
+      const alt = todas.filter((t) => t.i !== i).slice(0, MAX_ALT).map((t) => ({ label: t.label, ref: t.ref }));
+      if (alt.length) stream.alternatives = alt;
+      kino.log("elegido " + i + " " + String(stream.url).slice(0, 150));
+      return stream;
+    }
+
+    rank[s.nombre] = { p: Math.max(puntosDe(rank, s.nombre) - 1, -20), f: Date.now() };
+  }
+
+  await guardarRank(rank);
+
+  throw kino.error("unavailable", "sin captura", {
+    userMessage: t("No se pudo abrir el video. Prueba otro servidor.", "The video would not open. Try another server.")
+  });
+}
+
+/* ---------- compartir ---------- */
+
+async function enviarCompartir(v, share, installed, ctx) {
+  await kino.sleep(0);
+  const texto = String(v.shareText || "").trim().slice(0, 500);
+  const conTitulo = !!share && v.shareTitle !== false;
+  if (!texto && !conTitulo) {
+    return { toast: t("Escribe algo o adjunta el título.", "Write something or attach the title.", ctx) };
+  }
+  if (typeof kino.plugins !== "object") {
+    return { toast: t("Actualiza Kino para compartir en Kino Social.", "Update Kino to share on Kino Social.", ctx) };
+  }
+  const arg = { from: "PelisJuanita" };
+  if (texto) arg.text = texto;
+  if (conTitulo) arg.title = { kind: share.kind === "series" ? "series" : "movie", tmdb: Number(share.tmdb) };
+  try {
+    await kino.plugins.call("social", "share", arg);
+    return {
+      ui: [{ close: SHEET }],
+      state: { share: null },
+      toast: t("Listo: tienes el borrador en Kino Social para revisarlo y publicarlo.",
+               "Done: the draft waits in Kino Social for you to review and publish it.", ctx)
+    };
+  } catch (e) {
+    const code = e && e.code;
+    if (code === "provider_missing" && (!installed || installed[SOCIAL] !== true)) {
+      return {
+        ui: [{ close: SHEET }],
+        go: { installPlugin: { repo: SOCIAL } },
+        toast: t("Instala Kino Social para compartir.", "Install Kino Social to share.", ctx)
+      };
+    }
+    if (code === "provider_missing") {
+      return { toast: t("Kino Social está apagado o le falta configurarse: revísalo en Plugins.",
+                        "Kino Social is off or needs setting up: check it in Plugins.", ctx) };
+    }
+    if (code === "not_declared") {
+      return { toast: t("Actualiza Kino Social para compartir.", "Update Kino Social to share.", ctx) };
+    }
+    return { toast: t("No se pudo enviar a Kino Social. Inténtalo de nuevo.",
+                      "Could not send to Kino Social. Try again.", ctx) };
+  }
+}
+
+function hojaCompartir(share, ctx) {
+  const hijos = [
+    {
+      type: "TextField", key: "shareText", multiline: true, maxLines: 6, maxLength: 500,
+      labelText: t("Qué quieres contar", "What do you want to say", ctx),
+      labelTextEn: "What do you want to say"
+    }
+  ];
+  if (share) {
+    hijos.push({
+      type: "Switch", key: "shareTitle", value: true,
+      labelText: t("Adjuntar el título", "Attach the title", ctx),
+      labelTextEn: "Attach the title"
+    });
+  }
+  hijos.push({
+    type: "Text", style: "caption", color: "muted",
+    text: "Llega a Kino Social como borrador: allá lo revisas y lo publicas.",
+    textEn: "It reaches Kino Social as a draft: you review and post it there."
+  });
+  hijos.push({
+    type: "ElevatedButton", key: "shareSend", icon: "send", submit: true,
+    labelText: t("Enviar a Kino Social", "Send to Kino Social", ctx),
+    labelTextEn: "Send to Kino Social"
+  });
   return {
-    title: m.title,
-    overview: m.overview,
-    poster: poster(m.id),
-    backdrop: backdrop(m.id),
-    year: String(m.year),
-    genres: m.genres,
-    runtimeMinutes: m.runtime,
-    logo: art("logo", m.id),
-    ratings: m.ratings,
-    cast: m.cast.map((c) => ({ name: c.name, character: c.character, photo: poster(c.id) })),
+    type: "BottomSheet", key: SHEET,
+    title: t("Compartir en Kino Social", "Share on Kino Social", ctx),
+    titleEn: "Share on Kino Social",
+    children: [{
+      type: "Form", key: "shareForm", gap: 12,
+      onSubmitted: { event: "sendShare", timeoutMs: 15000 },
+      children: hijos
+    }]
   };
 }
 
-// ---------- apiVersion 7 (Kino 0.9.51), and the subtitles any plugin may export ----------
+/* ---------- pantalla ---------- */
 
-// `subtitles` (declared, so the consent sheet says so): the player's "Buscar subtítulos en línea" for any
-// movie or episode Kino knows by id, from any source. Kino 0.9.51 also says which FILE is playing (`file`:
-// its OpenSubtitles hash, size and name): the subtitle timed for that exact file goes first, labelled so.
-// Then the person's languages in their order; a machine translation is marked `translated`.
-export async function subtitles({ imdbId, tmdbId, kind, season, episode, languages, file }) {
-  const q = new URLSearchParams();
-  if (imdbId) q.set("imdb", imdbId);
-  if (tmdbId) q.set("tmdb", String(tmdbId));
-  if (kind === "series") { q.set("season", String(season)); q.set("episode", String(episode)); }
-  const found = await api("/subtitles?" + q);
-  const stem = (name) => String(name || "").toLowerCase().replace(/\.[a-z0-9]{2,4}$/, "");
-  const forThisFile = (s) => Boolean(file && ((file.hash && s.hash === file.hash) || (file.name && s.release && stem(s.release) === stem(file.name))));
-  const langRank = (s) => { const i = languages.indexOf(s.lang); return i < 0 ? languages.length : i; };
-  const rank = (s) => (forThisFile(s) ? 0 : 1000) + langRank(s) * 10 + (s.translated ? 1 : 0);
-  return found
-    .slice()
-    .sort((a, b) => rank(a) - rank(b))
-    .map((s) => ({
-      lang: s.lang,
-      url: base() + s.file,
-      format: s.format,
-      label: forThisFile(s) ? (s.label + " · para este archivo").slice(0, 60) : s.label,
-      translated: s.translated || undefined,
-    }));
+function barra(titulo, ctx, opts) {
+  const o = opts || {};
+  const leading = o.back
+    ? {
+        type: "IconButton", icon: "arrow_back",
+        labelText: t("Atrás", "Back", ctx), labelTextEn: "Back",
+        onPressed: { event: "back" }
+      }
+    : {
+        type: "IconButton", icon: "close",
+        labelText: t("Cerrar", "Close", ctx), labelTextEn: "Close",
+        onPressed: { close: true }
+      };
+  return {
+    type: "AppBar", mergeWithKinoBar: true, dense: true,
+    title: titulo, titleEn: o.titleEn, leading, actions: o.actions
+  };
 }
 
-// `tracking` (apiVersion 7, approved in red: "Le contará al servidor que escribas en su configuración qué
-// ves y cuándo lo terminas"): Kino calls track() for every movie or episode played on this device, from any
-// source, and keeps the event in its own queue until it is delivered (offline, app closed...). The server
-// marks what is in its library as watched, like its own app. The event id is the idempotency key. What the
-// error codes mean to Kino: `unavailable`/`rate_limited` (and network trouble) retry later, in order;
-// `auth_required`/`not_found` drop the event. Log the outcome, never the title.
-export async function track(event) {
-  const answer = await api("/playing", { method: "POST", body: { json: event }, headers: { "Idempotency-Key": event.id } });
-  kino.log("track:", event.type, answer && answer.ignored ? "skipped" : "delivered");
-  // A title the server does not have (it played from another source) is of no use to it: dropped, but not
-  // counted as a delivery (only a real one clears the red "No pudo avisar…" line in Ajustes).
-  return answer && answer.ignored ? { skipped: true } : { ok: true };
+function esqueleto() {
+  return { type: "Skeleton", shape: "block", height: 96 };
 }
 
-// `segments` (apiVersion 7): where a title's intro and credits are, for "Saltar intro" / "Saltar outro" on ANY
-// movie or episode Kino knows by id, the way an intro-skipper plugin of a media server knows them. Asked in the
-// background once the file plays; `durationMs` is that file's length, so the server answers for that cut.
-// For an episode `ids` are the episode's own and may be empty: the show's ids + season + episode then.
-// (This plugin's own files carry `skip` in their Stream instead, which wins over any segments answer.)
-export async function segments({ kind, ids, show, season, episode, durationMs }) {
-  const q = new URLSearchParams();
-  let known = false;
-  if (ids.imdb) { q.set("imdb", ids.imdb); known = true; }
-  if (ids.tmdb) { q.set("tmdb", String(ids.tmdb)); known = true; }
-  if (kind === "episode" && show) {
-    if (show.ids.imdb) { q.set("showImdb", show.ids.imdb); known = true; }
-    if (show.ids.tmdb) { q.set("showTmdb", String(show.ids.tmdb)); known = true; }
-    q.set("season", String(season));
-    q.set("episode", String(episode));
-  }
-  if (!known) return null;
-  if (durationMs) q.set("duration", String(durationMs));
-  const found = await api("/segments?" + q);
-  return found.map((s) => ({ type: s.type, startMs: Math.round(s.startMs), endMs: Math.round(s.endMs) }));
+function filaTexto(txt) {
+  return { type: "Text", text: txt, style: "h5", canRequestFocus: true };
 }
 
-// ---------- the settings form (apiVersion 6): status lines, buttons, and a check before saving ----------
-
-const EVENT_WORDS = { start: "empezaste a verlo", progress: "lo estás viendo", stop: "lo dejaste", watched: "visto" };
-
-// Why a call failed, in words for a status line (the form shows it as is).
-function failure(e) {
-  if (e.code === "auth_required") return "Tu servidor no acepta ese usuario y contraseña";
-  if (e.code === "timeout" || e.code === "network") return "Tu servidor no responde en esa dirección";
-  if (e.code === "host_not_allowed") return "Guarda la dirección para poder probarla";
-  return "Tu servidor respondió con un error";
+function tarjeta(it) {
+  return {
+    type: "ListTile",
+    leading: it.poster ? { type: "Image", url: it.poster, width: 56, aspect: "2:3", alt: it.title } : undefined,
+    title: it.title + (it.year ? " (" + it.year + ")" : ""),
+    subtitle: it.kind === "series" ? "Serie" : "Película",
+    subtitleEn: it.kind === "series" ? "Series" : "Movie",
+    onTap: { event: "detalle", arg: it.id }
+  };
 }
 
-// One text per `status` setting, asked when the form opens and after every button. It runs even while a
-// required setting is still empty, so it says what is missing.
-export async function settingsStatus() {
-  if (!kino.config.get("server")) return { estado: "Escribe la dirección de tu servidor", ultimoAviso: "Sin información" };
-  if (!kino.config.get("user") || !kino.config.get("password")) return { estado: "Escribe tu usuario y contraseña", ultimoAviso: "Sin información" };
+async function cargarHome() {
+  cache.error = null;
   try {
-    const s = await api("/status", { timeoutMs: 8000 });
-    const p = await api("/playing", { timeoutMs: 8000 });
-    return {
-      estado: `Conectado a ${s.name} ${s.version} como ${s.user}: ${s.titles} títulos`,
-      ultimoAviso: p.last ? `${p.last.title}: ${EVENT_WORDS[p.last.type] || p.last.type} (${p.count === 1 ? "1 aviso" : p.count + " avisos"} en total)` : "Tu servidor aún no ha recibido avisos",
-    };
+    const filas = await home();
+    const mapa = {};
+    for (const f of filas) for (const it of f.items) mapa[it.id] = it;
+    cache.filas = filas;
+    cache.mapa = mapa;
   } catch (e) {
-    return { estado: failure(e), ultimoAviso: "Sin información" };
+    cache.filas = null;
+    cache.mapa = null;
+    cache.error = (e && e.code) || "unavailable";
   }
 }
 
-// The form's buttons. "Cerrar sesión" also forgets this account's cached answers and the cookie jar;
-// "Usar el User-Agent de Kino" empties an optional setting through `clearSettings`, as if the person had
-// emptied the field and saved.
-export async function action(key) {
-  if (key === "probar") {
-    const started = Date.now();
-    const s = await api("/status", { timeoutMs: 8000 });
-    return { message: `${s.name} respondió en ${Date.now() - started} ms (versión ${s.version}).` };
-  }
-  if (key === "salir") {
+async function cargarDetalle(ref, base) {
+  cache.detalle = null;
+  const det = await detalle(ref);
+  const d = (det && (det.datos || det)) || {};
+  const serie = String(ref).charAt(0) === "s";
+  const info = {
+    ref,
+    titulo: d.titulo || d.nombre || (base && base.title) || t("Título", "Title"),
+    kind: serie ? "series" : "movie",
+    tmdb: Number(d.TMDbId) || (base && base.tmdb) || undefined,
+    plot: d.sinopsis || undefined,
+    poster: poster(d.img_frente || d.img_fondo),
+    eps: []
+  };
+  if (serie) {
     try {
-      await api("/session", { method: "DELETE" });
-    } catch (e) {
-      if (e.code !== "auth_required") throw e;
-    }
-    const mine = ":" + scope();
-    for (const k of kino.storage.keys()) if (k.endsWith(mine)) kino.storage.remove(k);
-    kino.cookies.clear();
-    return { message: "Sesión cerrada. La próxima vez Kino vuelve a entrar con tu usuario y contraseña." };
+      const r = await episodes(ref);
+      info.eps = (r && r.episodes) || [];
+    } catch (e) {}
   }
-  if (key === "quitarAgente") return { message: "Listo: los canales usan otra vez el User-Agent de Kino.", clearSettings: ["userAgent"] };
-  return null;
+  cache.detalle = info;
 }
 
-// Checked BEFORE Kino saves. Formats first, offline; then, when the server is the one already saved (a new
-// address becomes reachable only once saved), the account against it: a wrong password never gets saved.
-// `values` has only the valued settings, trimmed; kino.config.all() is what is saved now.
-export async function validateSettings(values) {
-  const errors = {};
-  const server = trimSlash(values.server || "");
-  try {
-    const u = new URL(server);
-    if ((u.pathname !== "/" && u.pathname !== "") || u.search) errors.server = "Escribe solo la dirección, sin rutas: por ejemplo http://192.168.1.10:8096";
-  } catch {
-    errors.server = "Esa no es una dirección completa: empieza por http:// o https://";
-  }
-  if (/\s/.test(String(values.user || ""))) errors.user = "El usuario no lleva espacios";
-  if (/[\r\n]/.test(String(values.userAgent || ""))) errors.userAgent = "El User-Agent va en una sola línea";
-  const others = Array.isArray(values.addresses) ? values.addresses : [];
-  if (others.some((a) => trimSlash(a.url) === server)) errors.addresses = "Esa dirección ya es la del servidor de arriba";
-  if (Object.keys(errors).length) return errors;
+function pantallaMain(ctx, state) {
+  const kids = [];
+  const filas = cache.filas;
 
-  const saved = kino.config.all();
-  if (saved.server && trimSlash(saved.server) === server && values.user && values.password) {
-    try {
-      const r = await kino.fetch(server + "/auth", { method: "POST", body: { json: { user: values.user, password: values.password } }, timeoutMs: 8000 });
-      if (r.status === 401) return { password: "Tu servidor no reconoce ese usuario con esa contraseña" };
-    } catch (e) {
-      kino.log("validateSettings: account not checked:", e.code);
+  if (cache.error) {
+    kids.push({
+      type: "Text",
+      text: t("No se pudo cargar el catálogo. Revisa tu conexión y vuelve a intentarlo.",
+              "The catalog could not load. Check your connection and try again.", ctx),
+      canRequestFocus: true
+    });
+    kids.push({
+      type: "ElevatedButton",
+      labelText: t("Reintentar", "Retry", ctx), labelTextEn: "Retry",
+      onPressed: { event: "refresh" }
+    });
+  } else if (!filas) {
+    kids.push(esqueleto(), esqueleto(), esqueleto());
+  } else {
+    kids.push({
+      type: "Text",
+      text: t("Películas y series en español. Toca un título para abrirlo.",
+              "Movies and series in Spanish. Tap a title to open it.", ctx),
+      canRequestFocus: true
+    });
+    for (const f of filas.slice(0, 10)) {
+      kids.push(filaTexto(f.title));
+      for (const it of f.items.slice(0, 10)) kids.push(tarjeta(it));
     }
   }
+
+  return {
+    type: "Scaffold",
+    appBar: barra("PelisJuanita", ctx, {
+      actions: [{
+        type: "IconButton", key: "shareBar", icon: "share",
+        labelText: t("Compartir", "Share", ctx), labelTextEn: "Share",
+        onPressed: { event: "openShare", arg: "" }
+      }]
+    }),
+    body: {
+      type: "SingleChildScrollView",
+      children: [{ type: "Column", padding: 16, gap: 12, children: kids }, hojaCompartir(state.share || null, ctx)]
+    }
+  };
+}
+
+function pantallaDetalle(ctx, state) {
+  const info = cache.detalle;
+  if (!info) {
+    return {
+      type: "Scaffold",
+      appBar: barra(t("Detalle", "Detail", ctx), ctx, { back: true }),
+      body: { type: "SingleChildScrollView", children: [esqueleto(), esqueleto()] }
+    };
+  }
+
+  const kids = [];
+  if (info.poster) kids.push({ type: "Image", url: info.poster, width: 140, aspect: "2:3", alt: info.titulo });
+  kids.push({ type: "Text", text: info.titulo, style: "h3", canRequestFocus: true });
+  kids.push({
+    type: "Text",
+    text: info.kind === "series" ? t("Serie", "Series", ctx) : t("Película", "Movie", ctx),
+    canRequestFocus: true
+  });
+  if (info.plot) kids.push({ type: "Text", text: info.plot, canRequestFocus: true });
+  kids.push({
+    type: "ElevatedButton",
+    labelText: t("Reproducir", "Play", ctx), labelTextEn: "Play", icon: "play",
+    onPressed: { go: { play: { ref: info.ref, kind: info.kind, id: idSeguro(info.ref), title: info.titulo } } }
+  });
+  if (info.tmdb) {
+    kids.push({
+      type: "TextButton", icon: "share",
+      labelText: t("Compartir", "Share", ctx), labelTextEn: "Share",
+      onPressed: { event: "openShare", arg: "title" }
+    });
+  }
+
+  if (info.eps.length) {
+    kids.push(filaTexto(t("Capítulos", "Episodes", ctx)));
+    for (const e of info.eps.slice(0, 150)) {
+      kids.push({
+        type: "ListTile",
+        title: e.title || t("Capítulo ", "Episode ", ctx) + e.number,
+        subtitle: t("Temporada ", "Season ", ctx) + e.season + " · " + t("Episodio ", "Episode ", ctx) + e.number,
+        onTap: { go: { play: { ref: e.ref, kind: "episode", id: idSeguro(e.ref), title: e.title || info.titulo } } }
+      });
+    }
+  }
+
+  return {
+    type: "Scaffold",
+    appBar: barra(info.titulo, ctx, { back: true }),
+    body: {
+      type: "SingleChildScrollView",
+      children: [{ type: "Column", padding: 16, gap: 12, children: kids }, hojaCompartir(state.share || null, ctx)]
+    }
+  };
+}
+
+export async function screen(ctx) {
+  await kino.sleep(0);
+  const c = ctx || {};
+  const state = c.state || {};
+  const ruta = (c.route && c.route.name) || "main";
+  if (ruta === "detalle") return pantallaDetalle(c, state);
+  return pantallaMain(c, state);
+}
+
+export async function screenEvent(ev) {
+  await kino.sleep(0);
+  const e = ev || {};
+  const name = e.name;
+  const arg = e.arg;
+  const state = e.state || {};
+  const installed = e.installed || {};
+  const ruta = (e.route && e.route.name) || "main";
+
+  if (name === "open") {
+    if (ruta === "detalle") {
+      const args = (e.route && e.route.args) || {};
+      const ref = typeof args.ref === "string" ? args.ref : null;
+      if (ref) {
+        try { await cargarDetalle(ref, { title: args.title, tmdb: args.tmdb }); } catch (x) { cache.detalle = null; }
+      }
+    } else if (!cache.filas) {
+      await cargarHome();
+    }
+    return { state: { listo: true } };
+  }
+
+  if (name === "refresh") {
+    if (ruta === "detalle" && cache.detalle) {
+      try { await cargarDetalle(cache.detalle.ref, cache.detalle); }
+      catch (x) { return { toast: t("No se pudo cargar el título.", "The title could not load.", e) }; }
+      return { state: { listo: true } };
+    }
+    await cargarHome();
+    return { state: { listo: true } };
+  }
+
+  if (name === "detalle" && arg) {
+    const it = cache.mapa && cache.mapa[String(arg)];
+    if (!it) return { toast: t("Ese título ya no está en la lista.", "That title is no longer in the list.", e) };
+    try {
+      await cargarDetalle(it.ref, it);
+    } catch (x) {
+      return { toast: t("No se pudo cargar el título.", "The title could not load.", e) };
+    }
+    return { route: { push: "detalle", params: { ref: it.ref } } };
+  }
+
+  if (name === "back") return { route: { pop: true } };
+
+  if (name === "openShare") {
+    const info = cache.detalle;
+    const share = arg === "title" && info && info.tmdb
+      ? { kind: info.kind, tmdb: info.tmdb, name: info.titulo }
+      : null;
+    const texto = share
+      ? (en(e) ? 'I\'m watching "' + share.name + '"' : "Estoy viendo «" + share.name + "»")
+      : "";
+    return {
+      state: { share, inputs: { shareText: texto, shareTitle: !!share } },
+      ui: [{ open: SHEET }]
+    };
+  }
+
+  if (name === "sendShare") {
+    const v = Object.assign({}, state.inputs || {}, (e.value && typeof e.value === "object") ? e.value : {});
+    return enviarCompartir(v, state.share || null, installed, e);
+  }
+
   return null;
 }

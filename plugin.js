@@ -2,7 +2,7 @@
 // Token: sha256(cert:paquete::seed:minutoEpoch).minutoEpoch
 // Servidores: base64(base64) -> AES-256-CBC (llave e IV fijos del sitio) -> JSON
 
-const VERSION_PLUGIN = "1.3.3";
+const VERSION_PLUGIN = "1.3.4";
 
 const BASE = "https://pelisjuanita.com/tv/app";
 const ORIGEN = "https://pelisjuanita.com";
@@ -359,29 +359,45 @@ function recolectar(r, out, hondura) {
 // Para el log: quita lo que va después del "?" (ahí viajan tokens y la IP).
 function sinQuery(s) { return String(s).replace(/\?[^"'\s,}]*/g, "?…"); }
 
-async function capturar(url) {
-  await kino.sleep(0);
-  const r = await kino.browser.capture(url, {
-    captureAll: kino.browser.captureAll === true,
-    timeoutMs: 7000
+// El navegador oculto de Kino solo admite UNA página a la vez: si se le pide una segunda mientras la
+// primera sigue abierta, responde "busy" y se pierde ese intento. Esta cola hace que cada llamada a
+// capturar() espere a que termine la anterior, para nunca chocar.
+let colaCaptura = Promise.resolve();
+function enCola(trabajo) {
+  const resultado = colaCaptura.then(trabajo, trabajo);
+  colaCaptura = resultado.then(() => {}, () => {});
+  return resultado;
+}
+
+// "fin" es el instante (Date.now()) en el que se agota el presupuesto total de resolve(); el tiempo
+// que se le da a ESTE servidor se calcula justo cuando le toca su turno en la cola, no cuando se pidió,
+// porque puede llevar un rato esperando a que termine el servidor anterior.
+async function capturar(url, fin) {
+  return enCola(async () => {
+    await kino.sleep(0);
+    const ms = Math.max(1500, Math.min(7000, fin - Date.now() - 500));
+    const r = await kino.browser.capture(url, {
+      captureAll: kino.browser.captureAll === true,
+      timeoutMs: ms
+    });
+    try { kino.log("cruda " + sinQuery(JSON.stringify(r)).slice(0, 260)); } catch (e) {}
+
+    const cands = [];
+    recolectar(r, cands, 0);
+
+    const vistos = {};
+    const buenos = [];
+    for (const c of cands) {
+      if (!c.url || vistos[c.url]) continue;
+      vistos[c.url] = true;
+      if (esBasura(c.url)) continue;
+      kino.log("cand " + sinQuery(c.url).slice(0, 150));
+      buenos.push(c);
+    }
+    if (!buenos.length) return null;
+    const pref = buenos.find((c) => esHls(c.url)) || buenos.find((c) => esDirecto(c.url));
+    return pref || buenos[0];
   });
-  try { kino.log("cruda " + sinQuery(JSON.stringify(r)).slice(0, 260)); } catch (e) {}
-
-  const cands = [];
-  recolectar(r, cands, 0);
-
-  const vistos = {};
-  const buenos = [];
-  for (const c of cands) {
-    if (!c.url || vistos[c.url]) continue;
-    vistos[c.url] = true;
-    if (esBasura(c.url)) continue;
-    kino.log("cand " + sinQuery(c.url).slice(0, 150));
-    buenos.push(c);
-  }
-  if (!buenos.length) return null;
-  const pref = buenos.find((c) => esHls(c.url)) || buenos.find((c) => esDirecto(c.url));
-  return pref || buenos[0];
 }
 
 /* ---------- catálogo ---------- */
@@ -678,7 +694,8 @@ export async function resolve(ref) {
   const penaliza = (s, n) => { rank[s.nombre] = Math.max((Number(rank[s.nombre]) || 0) - n, -20); cambio = true; };
 
   // Un servidor: captura el video y comprueba que abre. Devuelve el video o null.
-  const intentar = async (i) => {
+  // "ms" es cuánto puede durar la captura con el navegador oculto (se recorta cuando hay varios en la cola).
+  const intentar = async (i, ms) => {
     const s = lista[i];
     if (!s || !s.url) return null;
     kino.log("intento " + i + " " + s.nombre);
@@ -687,7 +704,7 @@ export async function resolve(ref) {
       stream = { url: s.url, mime: mimeDe(s.url) };
     } else {
       try {
-        const cap = await capturar(s.url);
+        const cap = await capturar(s.url, ms);
         if (cap) {
           stream = { url: cap.url, mime: mimeDe(cap.url, cap.mime) };
           const h = limpiarHeaders(cap.headers);
@@ -715,14 +732,25 @@ export async function resolve(ref) {
     promesas.forEach((pr) => pr.then((v) => { if (v && !v.malo) res(v); }, () => {}).then(() => { if (--n === 0) res(null); }));
   });
 
-  // Si la persona eligió un servidor, va solo; si no, los dos mejores se prueban a la vez.
+  // El navegador oculto solo abre una página a la vez (capturar() los pone en cola), así que un grupo con
+  // más de un servidor sin enlace directo no gana nada probándolos "a la vez": el segundo solo espera a que
+  // el primero termine. Se les da a cada uno lo que quede de tiempo repartido entre ellos.
+  const lanzarGrupo = (g) => {
+    const necesitaNavegador = g.filter((i) => !esDirecto(lista[i].url) && !esHls(lista[i].url));
+    if (necesitaNavegador.length <= 1) return g.map((i) => intentar(i, 7000));
+    const cupo = Math.max(3000, Math.min(7000, Math.floor((fin - Date.now() - 500) / necesitaNavegador.length)));
+    kino.log("grupo de " + necesitaNavegador.length + " servidores con navegador: se prueban en fila, " + cupo + "ms cada uno");
+    return g.map((i) => intentar(i, cupo));
+  };
+
+  // Si la persona eligió un servidor, va solo; si no, los dos mejores se prueban (en fila si ambos necesitan el navegador).
   const grupos = pedido >= 0 && orden[0] === pedido ? [[orden[0]], orden.slice(1, 3), orden.slice(3)] : [orden.slice(0, 2), orden.slice(2, 3), orden.slice(3)];
   const rechazados = [];
   let ganador = null;
   for (const g of grupos) {
     if (!g.length || muerto) continue;
     if (Date.now() + 9000 > fin && ganador === null && g !== grupos[0]) { kino.log("sin tiempo para más servidores"); break; }
-    const trabajos = g.map((i) => intentar(i).then((r) => { if (r && r.malo) rechazados.push(r); return r; }));
+    const trabajos = lanzarGrupo(g).map((p) => p.then((r) => { if (r && r.malo) rechazados.push(r); return r; }));
     ganador = await primero(trabajos);
     if (ganador) break;
   }

@@ -5,7 +5,7 @@
   "version": "1.2.0",
   "apiVersion": 20,
   "entry": "plugin.js",
-  "icon": "icon.png",
+  "icon": "",
   "hosts": ["pelisjuanita.com", "image.tmdb.org"],
   "fetchHosts": "any",
   "streamHosts": "any",

@@ -1,8 +1,8 @@
 // PelisJuanita para Kino. Solo películas y series.
 // Token: sha256(cert:paquete::seed:minutoEpoch).minutoEpoch
-// Servidores: base64(base64) -> AES-256-CBC (llave e IV fijos del sitio)
+// Servidores: base64(base64) -> AES-256-CBC (llave e IV fijos del sitio) -> JSON
 
-const VERSION_PLUGIN = "1.2.1";
+const VERSION_PLUGIN = "1.1.6";
 
 const BASE = "https://pelisjuanita.com/tv/app";
 const ORIGEN = "https://pelisjuanita.com";
@@ -14,15 +14,11 @@ const UA   = "Mozilla/5.0 (Linux; Android 14; Pixel 8 Pro) AppleWebKit/537.36 (K
 const HDR  = { "User-Agent": UA, Accept: "application/json" };
 const SEED_TTL = 3600000;
 const MAX_ALT  = 8;
-const MAX_INTENTOS = 6;
-const ESPERA_FALLO = 600000;
-const MAX_PAGINAS_HOME = 6;
-const MAX_POR_FILA = 100;
 const SOCIAL   = "kinotvapp/kino-social";
 const SHEET    = "compartir";
 
-const BUENOS = /vimeus|vimeos|callistanise|vidhide|voe\.sx|streamtape|hglink|hanerix/i;
-const MALOS  = /waaw|filemoon|bysesukior|seriesplayer|savefiles|morencius/i;
+const BUENOS = /vimeus|vimeos|callistanise|vidhide|voe\.sx|streamtape|hglink/i;
+const MALOS  = /waaw|filemoon|seriesplayer|bysesukior|savefiles|morencius/i;
 
 const GEN = {
   accion: "accion", "acción": "accion", comedia: "comedia", drama: "drama",
@@ -42,13 +38,11 @@ const GEN = {
 };
 
 let cache = { filas: null, mapa: null, detalle: null, error: null };
-let lista = { ref: null, items: [], next: undefined };
 
 function enc(v) { return encodeURIComponent(String(v)); }
 function en(ctx) { return String((ctx && ctx.lang) || kino.lang || "").startsWith("en"); }
 function t(es, ingles, ctx) { return en(ctx) ? ingles : es; }
 function idSeguro(s) { return String(s || "").replace(/[^A-Za-z0-9._~-]/g, "-").slice(0, 110) || "x"; }
-function hostDe(u) { const m = /^https?:\/\/([^\/?#]+)/i.exec(String(u || "")); return m ? m[1].toLowerCase() : ""; }
 
 /* ---------- token ---------- */
 
@@ -166,7 +160,8 @@ function urlServidor(s) {
 }
 
 function idiomaServidor(s) {
-  return String((s && (s.idioma || s.language || s.lang)) || "").trim();
+  const v = String((s && (s.idioma || s.language || s.lang)) || "").trim();
+  return v;
 }
 
 async function descifrarTexto(txt) {
@@ -238,12 +233,8 @@ function esDirecto(url) {
   return /\.(m3u8|mp4|mkv|webm|m4v|mov)(\?|$)/i.test(url);
 }
 
-function esM3u8(url) {
-  return /\.m3u8(\?|$)/i.test(url);
-}
-
 function esHls(url) {
-  return esM3u8(url) || /\/hls\d*\//i.test(url) || /\/playlist/i.test(url) || /\/manifest/i.test(url) || /\.txt(\?|$)/i.test(url);
+  return /\.m3u8(\?|$)/i.test(url) || /\/hls\//i.test(url) || /master\.m3u8/i.test(url) || /\/playlist/i.test(url) || /\/manifest/i.test(url);
 }
 
 function mimeDe(url, dado) {
@@ -268,48 +259,6 @@ function limpiarHeaders(h) {
   return Object.keys(out).length ? out : undefined;
 }
 
-// El CDN exige el Referer del reproductor real: si la captura trae Origin, ese manda.
-function cabecerasDe(cap, embedUrl) {
-  const h = limpiarHeaders(cap && cap.headers) || {};
-  if (!h.Referer) {
-    const org = h.Origin && /^https?:\/\//i.test(h.Origin) ? h.Origin.replace(/\/+$/, "") + "/" : "";
-    h.Referer = org || String(embedUrl || "");
-  }
-  if (!h.Origin && h.Referer) {
-    const m = /^(https?:\/\/[^\/?#]+)/i.exec(h.Referer);
-    if (m) h.Origin = m[1];
-  }
-  if (!h["User-Agent"]) h["User-Agent"] = UA;
-  return h;
-}
-
-// Abre el stream como lo hará el reproductor: si no contesta o no es un manifiesto, no sirve.
-async function probar(s) {
-  try {
-    const r = await kino.fetch(s.url, { headers: s.headers || {}, timeoutMs: 4500 });
-    if (!r.ok) { kino.log("verifica NO http " + r.status + " " + hostDe(s.url)); return false; }
-    if (!esHls(s.url)) return true;
-    const cuerpo = String(await r.text()).slice(0, 300);
-    if (/#EXTM3U/.test(cuerpo)) return true;
-    kino.log("verifica NO no es manifiesto " + hostDe(s.url));
-    return false;
-  } catch (e) {
-    kino.log("verifica NO error " + String((e && e.code) || (e && e.message) || e).slice(0, 40));
-    return false;
-  }
-}
-
-function puntosDe(r, nombre) {
-  const v = r[nombre];
-  if (typeof v === "number") return v;
-  return (v && Number(v.p)) || 0;
-}
-
-function falloDe(r, nombre) {
-  const v = r[nombre];
-  return (v && Number(v.f)) || 0;
-}
-
 async function cargarRank() {
   try {
     const s = await kino.storage.get("rank");
@@ -320,36 +269,15 @@ async function cargarRank() {
 }
 
 async function guardarRank(r) {
-  try {
-    const claves_ = Object.keys(r);
-    if (claves_.length > 60) {
-      claves_.sort((a, b) => puntosDe(r, b) - puntosDe(r, a));
-      const podado = {};
-      for (const k of claves_.slice(0, 60)) podado[k] = r[k];
-      r = podado;
-    }
-    await kino.storage.set("rank", JSON.stringify(r));
-  } catch (e) {}
+  try { await kino.storage.set("rank", JSON.stringify(r)); } catch (e) {}
 }
 
 function prioridad(nombre, url) {
-  const txt = String(nombre || "") + " " + String(url || "");
   let p = 0;
-  if (esM3u8(url)) p += 4;
-  else if (esHls(url)) p += 2;
+  if (esHls(url)) p += 3;
   else if (esDirecto(url)) p += 1;
-  if (BUENOS.test(txt)) p += 2;
-  if (MALOS.test(txt)) p -= 3;
-  return p;
-}
-
-function claveDe(s) { return s.nombre + "|" + hostDe(s.url); }
-
-function puntajeDe(rank, s) {
-  const k = claveDe(s);
-  let p = prioridad(s.nombre, s.url) + puntosDe(rank, k);
-  const f = falloDe(rank, k);
-  if (f && Date.now() - f < ESPERA_FALLO) p -= 6;
+  if (BUENOS.test(nombre)) p += 2;
+  if (MALOS.test(nombre)) p -= 3;
   return p;
 }
 
@@ -393,10 +321,7 @@ async function capturar(url) {
     buenos.push(c);
   }
   if (!buenos.length) return null;
-  const pref =
-    buenos.find((c) => esM3u8(c.url)) ||
-    buenos.find((c) => esHls(c.url)) ||
-    buenos.find((c) => esDirecto(c.url));
+  const pref = buenos.find((c) => esHls(c.url)) || buenos.find((c) => esDirecto(c.url));
   return pref || buenos[0];
 }
 
@@ -404,73 +329,29 @@ async function capturar(url) {
 
 export async function home() {
   await kino.sleep(0);
-  const mapa = {};
-  const orden = [];
-  const vistos = {};
-  const inicio = Date.now();
-
-  for (let pag = 1; pag <= MAX_PAGINAS_HOME; pag++) {
-    if (Date.now() - inicio > 12000) break;
-    const j = await api("home.php?q=&pagina=" + pag);
-    const secs = (j && j.sections) || [];
-    if (!secs.length) break;
-    let nuevos = 0;
-    for (const sec of secs) {
-      const key = idSeguro(sec.categoria || "x");
-      if (!vistos[key]) {
-        vistos[key] = { title: sec.categoria || "Fila", genre: generoFila(sec.categoria) };
-        orden.push(key);
-        mapa[key] = [];
-      }
-      for (const d of sec.data || []) {
-        const it = item(d);
-        if (!it) continue;
-        if (mapa[key].some((x) => x.id === it.id)) continue;
-        mapa[key].push(it);
-        nuevos++;
-      }
-    }
-    if (!nuevos) break;
-  }
-
+  const j = await api("home.php?q=&pagina=1");
   const filas = [];
-  for (const key of orden) {
-    const items = mapa[key].slice(0, MAX_POR_FILA);
+  let n = 0;
+  for (const sec of (j && j.sections) || []) {
+    const items = [];
+    for (const d of sec.data || []) {
+      if (String(d.tipo || "").toUpperCase() === "TV") continue;
+      const it = item(d);
+      if (!it) continue;
+      items.push(it);
+      if (items.length >= 60) break;
+    }
     if (!items.length) continue;
+    n++;
     filas.push({
-      id: "fila-" + key.slice(0, 30),
-      title: vistos[key].title,
-      genre: vistos[key].genre,
-      ref: "f:" + key,
+      id: "fila-" + n + "-" + idSeguro(sec.categoria || "x").slice(0, 30),
+      title: sec.categoria || "Fila " + n,
+      genre: generoFila(sec.categoria),
       items
     });
     if (filas.length >= 20) break;
   }
   return filas;
-}
-
-export async function browse(ref, cursor) {
-  await kino.sleep(0);
-  const key = String(ref || "").replace(/^f:/, "");
-  const desde = Number(cursor) || 0;
-  const inicio = Date.now();
-  const items = [];
-  for (let pag = 1; pag <= MAX_PAGINAS_HOME; pag++) {
-    if (Date.now() - inicio > 12000) break;
-    const j = await api("home.php?q=&pagina=" + pag);
-    const sec = ((j && j.sections) || []).find((s) => idSeguro(s.categoria || "x") === key);
-    if (!sec) continue;
-    for (const d of sec.data || []) {
-      const it = item(d);
-      if (!it) continue;
-      if (items.some((x) => x.id === it.id)) continue;
-      items.push(it);
-    }
-    if (items.length > desde + 100) break;
-  }
-  const out = { items: items.slice(desde, desde + 60) };
-  if (items.length > desde + 60) out.next = String(desde + 60);
-  return out;
 }
 
 export async function search({ query, cursor }) {
@@ -496,13 +377,11 @@ export async function episodes(ref) {
   await kino.sleep(0);
   const slug = String(ref || "").split(":")[1];
   if (!slug) return { episodes: [] };
-  const inicio = Date.now();
   const det = await api("series.php?slug=" + enc(slug));
   const d = (det && det.datos) || det || {};
   const n = Number(d.temporadas) || 1;
   const out = [];
-  for (let t = 1; t <= Math.min(n, 20); t++) {
-    if (Date.now() - inicio > 12000) break;
+  for (let t = 1; t <= Math.min(n, 30); t++) {
     const j = await api("series.php?slug=" + enc(slug) + "&t=" + t);
     const eps = (j && (j.episodios || (j.datos && j.datos.episodios))) || [];
     let pos = 0;
@@ -549,52 +428,55 @@ export async function resolve(ref) {
 
   const det = await detalle(base);
   const d = (det && (det.datos || det)) || {};
-  const lista_ = await decifrar(d.servidores);
-  kino.log("servidores " + lista_.length);
-  if (!lista_.length) {
+  const lista = await decifrar(d.servidores);
+  kino.log("servidores " + lista.length);
+  if (!lista.length) {
     throw kino.error("unavailable", "sin servidores", {
       userMessage: t("No hay ningún servidor disponible para este título.", "There is no server available for this title.")
     });
   }
 
-  const rank = await cargarRank();
   const etiqueta = (s) => s.idioma ? s.nombre + " (" + s.idioma + ")" : s.nombre;
 
   const todas = [];
-  for (let i = 0; i < lista_.length; i++) {
-    todas.push({ i, label: etiqueta(lista_[i]), ref: base + "#" + i });
+  for (let i = 0; i < lista.length; i++) {
+    todas.push({ label: etiqueta(lista[i]), ref: base + "#" + i });
   }
-  todas.sort((a, b) => puntajeDe(rank, lista_[b.i]) - puntajeDe(rank, lista_[a.i]));
 
-  // El pedido va primero; el resto por puntaje. Se marcan para no repetir el índice 0.
+  const rank = await cargarRank();
+  const puntaje = (i) => prioridad(lista[i].nombre, lista[i].url) + (Number(rank[lista[i].nombre]) || 0);
+  const indices = [];
+  for (let i = 0; i < lista.length; i++) indices.push(i);
+  indices.sort((a, b) => puntaje(b) - puntaje(a));
+
   const orden = [];
-  const usados = {};
-  if (pedido > 0 && lista_[pedido]) { orden.push(pedido); usados[pedido] = 1; }
-  for (const t of todas) {
-    if (usados[t.i]) continue;
-    if (orden.length >= MAX_INTENTOS) break;
-    orden.push(t.i);
-    usados[t.i] = 1;
+  if (pedido > 0 && lista[pedido]) orden.push(pedido);
+  for (const i of indices) {
+    if (i === pedido) continue;
+    if (orden.length >= 3) break;
+    orden.push(i);
   }
 
-  const limite = Date.now() + 17000;
+  const limite = Date.now() + 20000;
   let muerto = false;
+  let cambio = false;
 
   for (const i of orden) {
     if (muerto || Date.now() > limite) break;
-    const s = lista_[i];
+    const s = lista[i];
     if (!s || !s.url) continue;
     kino.log("intento " + i + " " + s.nombre);
 
     let stream = null;
-    if (esDirecto(s.url)) {
+    if (esDirecto(s.url) || esHls(s.url)) {
       stream = { url: s.url, mime: mimeDe(s.url) };
     } else {
       try {
         const cap = await capturar(s.url);
         if (cap) {
           stream = { url: cap.url, mime: mimeDe(cap.url, cap.mime) };
-          stream.headers = cabecerasDe(cap, s.url);
+          const h = limpiarHeaders(cap.headers);
+          if (h) stream.headers = h;
         }
       } catch (e) {
         const cod = String((e && (e.code || e.message)) || "");
@@ -604,23 +486,20 @@ export async function resolve(ref) {
     }
 
     if (stream) {
-      const abre = await probar(stream);
-      if (!abre) {
-        rank[claveDe(s)] = { p: Math.max(puntosDe(rank, claveDe(s)) - 1, -20), f: Date.now() };
-        continue;
-      }
-      rank[claveDe(s)] = { p: Math.min(puntosDe(rank, claveDe(s)) + 1, 20), f: 0 };
-      await guardarRank(rank);
-      const alt = todas.filter((x) => x.i !== i).slice(0, MAX_ALT).map((x) => ({ label: x.label, ref: x.ref }));
+      rank[s.nombre] = Math.min((Number(rank[s.nombre]) || 0) + 1, 20);
+      cambio = true;
+      const alt = todas.filter((a) => a.ref !== base + "#" + i).slice(0, MAX_ALT);
       if (alt.length) stream.alternatives = alt;
       kino.log("elegido " + i + " " + String(stream.url).slice(0, 150));
+      if (cambio) await guardarRank(rank);
       return stream;
     }
 
-    rank[claveDe(s)] = { p: Math.max(puntosDe(rank, claveDe(s)) - 1, -20), f: Date.now() };
+    rank[s.nombre] = Math.max((Number(rank[s.nombre]) || 0) - 1, -20);
+    cambio = true;
   }
 
-  await guardarRank(rank);
+  if (cambio) await guardarRank(rank);
 
   throw kino.error("unavailable", "sin captura", {
     userMessage: t("No se pudo abrir el video. Prueba otro servidor.", "The video would not open. Try another server.")
@@ -786,13 +665,6 @@ async function cargarDetalle(ref, base) {
   cache.detalle = info;
 }
 
-async function cargarLista(ref, cursor) {
-  const r = await browse(ref, cursor);
-  lista.ref = ref;
-  lista.items = (cursor ? lista.items : []).concat((r && r.items) || []);
-  lista.next = r && r.next;
-}
-
 function pantallaMain(ctx, state) {
   const kids = [];
   const filas = cache.filas;
@@ -820,14 +692,7 @@ function pantallaMain(ctx, state) {
     });
     for (const f of filas.slice(0, 10)) {
       kids.push(filaTexto(f.title));
-      for (const it of f.items.slice(0, 12)) kids.push(tarjeta(it));
-      if (f.items.length > 12) {
-        kids.push({
-          type: "TextButton",
-          labelText: t("Ver más", "See more", ctx), labelTextEn: "See more",
-          onPressed: { event: "verMas", arg: f.ref }
-        });
-      }
+      for (const it of f.items.slice(0, 10)) kids.push(tarjeta(it));
     }
   }
 
@@ -844,24 +709,6 @@ function pantallaMain(ctx, state) {
       type: "SingleChildScrollView",
       children: [{ type: "Column", padding: 16, gap: 12, children: kids }, hojaCompartir(state.share || null, ctx)]
     }
-  };
-}
-
-function pantallaLista(ctx) {
-  const kids = [];
-  if (!lista.items.length) kids.push(esqueleto(), esqueleto());
-  for (const it of lista.items) kids.push(tarjeta(it));
-  if (lista.next) {
-    kids.push({
-      type: "ElevatedButton",
-      labelText: t("Cargar más", "Load more", ctx), labelTextEn: "Load more",
-      onPressed: { event: "masLista" }
-    });
-  }
-  return {
-    type: "Scaffold",
-    appBar: barra(t("Lista", "List", ctx), ctx, { back: true }),
-    body: { type: "SingleChildScrollView", children: [{ type: "Column", padding: 16, gap: 12, children: kids }] }
   };
 }
 
@@ -925,7 +772,6 @@ export async function screen(ctx) {
   const state = c.state || {};
   const ruta = (c.route && c.route.name) || "main";
   if (ruta === "detalle") return pantallaDetalle(c, state);
-  if (ruta === "lista") return pantallaLista(c);
   return pantallaMain(c, state);
 }
 
@@ -945,11 +791,6 @@ export async function screenEvent(ev) {
       if (ref) {
         try { await cargarDetalle(ref, { title: args.title, tmdb: args.tmdb }); } catch (x) { cache.detalle = null; }
       }
-    } else if (ruta === "lista") {
-      const args = (e.route && e.route.args) || {};
-      if (args.ref && !lista.items.length) {
-        try { await cargarLista(String(args.ref), ""); } catch (x) {}
-      }
     } else if (!cache.filas) {
       await cargarHome();
     }
@@ -962,25 +803,7 @@ export async function screenEvent(ev) {
       catch (x) { return { toast: t("No se pudo cargar el título.", "The title could not load.", e) }; }
       return { state: { listo: true } };
     }
-    if (ruta === "lista" && lista.ref) {
-      try { await cargarLista(lista.ref, ""); }
-      catch (x) { return { toast: t("No se pudo cargar la lista.", "Could not load the list.", e) }; }
-      return { state: { listo: true } };
-    }
     await cargarHome();
-    return { state: { listo: true } };
-  }
-
-  if (name === "verMas" && arg) {
-    lista = { ref: String(arg), items: [], next: undefined };
-    try { await cargarLista(String(arg), ""); }
-    catch (x) { return { toast: t("No se pudo abrir la lista.", "Could not open the list.", e) }; }
-    return { route: { push: "lista", params: { ref: String(arg) } } };
-  }
-
-  if (name === "masLista" && lista.ref && lista.next) {
-    try { await cargarLista(lista.ref, lista.next); }
-    catch (x) { return { toast: t("No se pudo cargar más.", "Could not load more.", e) }; }
     return { state: { listo: true } };
   }
 

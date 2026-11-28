@@ -1,8 +1,8 @@
 // PelisJuanita para Kino. Solo películas y series.
 // Token: sha256(cert:paquete::seed:minutoEpoch).minutoEpoch
-// Servidores: base64(base64) -> AES-256-CBC (llave e IV fijos del sitio) -> JSON
+// Servidores: base64(base64) -> AES-256-CBC (llave e IV fijos del sitio)
 
-const VERSION_PLUGIN = "1.1.7";
+const VERSION_PLUGIN = "1.2.0";
 
 const BASE = "https://pelisjuanita.com/tv/app";
 const ORIGEN = "https://pelisjuanita.com";
@@ -14,6 +14,7 @@ const UA   = "Mozilla/5.0 (Linux; Android 14; Pixel 8 Pro) AppleWebKit/537.36 (K
 const HDR  = { "User-Agent": UA, Accept: "application/json" };
 const SEED_TTL = 3600000;
 const MAX_ALT  = 8;
+const MAX_INTENTOS = 6;
 const ESPERA_FALLO = 600000;
 const SOCIAL   = "kinotvapp/kino-social";
 const SHEET    = "compartir";
@@ -44,6 +45,7 @@ function enc(v) { return encodeURIComponent(String(v)); }
 function en(ctx) { return String((ctx && ctx.lang) || kino.lang || "").startsWith("en"); }
 function t(es, ingles, ctx) { return en(ctx) ? ingles : es; }
 function idSeguro(s) { return String(s || "").replace(/[^A-Za-z0-9._~-]/g, "-").slice(0, 110) || "x"; }
+function hostDe(u) { const m = /^https?:\/\/([^\/?#]+)/i.exec(String(u || "")); return m ? m[1].toLowerCase() : ""; }
 
 /* ---------- token ---------- */
 
@@ -161,8 +163,7 @@ function urlServidor(s) {
 }
 
 function idiomaServidor(s) {
-  const v = String((s && (s.idioma || s.language || s.lang)) || "").trim();
-  return v;
+  return String((s && (s.idioma || s.language || s.lang)) || "").trim();
 }
 
 async function descifrarTexto(txt) {
@@ -264,6 +265,37 @@ function limpiarHeaders(h) {
   return Object.keys(out).length ? out : undefined;
 }
 
+// El CDN exige el Referer del reproductor real: si la captura trae Origin, ese manda.
+function cabecerasDe(cap, embedUrl) {
+  const h = limpiarHeaders(cap && cap.headers) || {};
+  if (!h.Referer) {
+    const org = h.Origin && /^https?:\/\//i.test(h.Origin) ? h.Origin.replace(/\/+$/, "") + "/" : "";
+    h.Referer = org || String(embedUrl || "");
+  }
+  if (!h.Origin && h.Referer) {
+    const m = /^(https?:\/\/[^\/?#]+)/i.exec(h.Referer);
+    if (m) h.Origin = m[1];
+  }
+  if (!h["User-Agent"]) h["User-Agent"] = UA;
+  return h;
+}
+
+// Abre el stream como lo hará el reproductor: si no contesta o no es un manifiesto, no sirve.
+async function probar(s) {
+  try {
+    const r = await kino.fetch(s.url, { headers: s.headers || {}, timeoutMs: 4500 });
+    if (!r.ok) { kino.log("verifica NO http " + r.status + " " + hostDe(s.url)); return false; }
+    if (!esHls(s.url)) return true;
+    const cuerpo = String(await r.text()).slice(0, 300);
+    if (/#EXTM3U/.test(cuerpo)) return true;
+    kino.log("verifica NO no es manifiesto " + hostDe(s.url));
+    return false;
+  } catch (e) {
+    kino.log("verifica NO error " + String((e && e.code) || (e && e.message) || e).slice(0, 40));
+    return false;
+  }
+}
+
 function puntosDe(r, nombre) {
   const v = r[nombre];
   if (typeof v === "number") return v;
@@ -286,11 +318,11 @@ async function cargarRank() {
 
 async function guardarRank(r) {
   try {
-    const claves = Object.keys(r);
-    if (claves.length > 60) {
-      claves.sort((a, b) => puntosDe(r, b) - puntosDe(r, a));
+    const claves_ = Object.keys(r);
+    if (claves_.length > 60) {
+      claves_.sort((a, b) => puntosDe(r, b) - puntosDe(r, a));
       const podado = {};
-      for (const k of claves.slice(0, 60)) podado[k] = r[k];
+      for (const k of claves_.slice(0, 60)) podado[k] = r[k];
       r = podado;
     }
     await kino.storage.set("rank", JSON.stringify(r));
@@ -308,9 +340,12 @@ function prioridad(nombre, url) {
   return p;
 }
 
-function puntajeDe(rank, nombre, url) {
-  let p = prioridad(nombre, url) + puntosDe(rank, nombre);
-  const f = falloDe(rank, nombre);
+function claveDe(s) { return s.nombre + "|" + hostDe(s.url); }
+
+function puntajeDe(rank, s) {
+  const k = claveDe(s);
+  let p = prioridad(s.nombre, s.url) + puntosDe(rank, k);
+  const f = falloDe(rank, k);
   if (f && Date.now() - f < ESPERA_FALLO) p -= 6;
   return p;
 }
@@ -414,11 +449,13 @@ export async function episodes(ref) {
   await kino.sleep(0);
   const slug = String(ref || "").split(":")[1];
   if (!slug) return { episodes: [] };
+  const inicio = Date.now();
   const det = await api("series.php?slug=" + enc(slug));
   const d = (det && det.datos) || det || {};
   const n = Number(d.temporadas) || 1;
   const out = [];
-  for (let t = 1; t <= Math.min(n, 30); t++) {
+  for (let t = 1; t <= Math.min(n, 20); t++) {
+    if (Date.now() - inicio > 12000) break;
     const j = await api("series.php?slug=" + enc(slug) + "&t=" + t);
     const eps = (j && (j.episodios || (j.datos && j.datos.episodios))) || [];
     let pos = 0;
@@ -474,23 +511,26 @@ export async function resolve(ref) {
   }
 
   const rank = await cargarRank();
-
   const etiqueta = (s) => s.idioma ? s.nombre + " (" + s.idioma + ")" : s.nombre;
+
   const todas = [];
   for (let i = 0; i < lista.length; i++) {
     todas.push({ i, label: etiqueta(lista[i]), ref: base + "#" + i });
   }
-  todas.sort((a, b) => puntajeDe(rank, lista[b.i].nombre, lista[b.i].url) - puntajeDe(rank, lista[a.i].nombre, lista[a.i].url));
+  todas.sort((a, b) => puntajeDe(rank, lista[b.i]) - puntajeDe(rank, lista[a.i]));
 
+  // El pedido va primero; el resto por puntaje. Se marcan para no repetir el índice 0.
   const orden = [];
-  if (pedido > 0 && lista[pedido]) orden.push(pedido);
+  const usados = {};
+  if (pedido > 0 && lista[pedido]) { orden.push(pedido); usados[pedido] = 1; }
   for (const t of todas) {
-    if (t.i === pedido) continue;
-    if (orden.length >= 3) break;
+    if (usados[t.i]) continue;
+    if (orden.length >= MAX_INTENTOS) break;
     orden.push(t.i);
+    usados[t.i] = 1;
   }
 
-  const limite = Date.now() + 20000;
+  const limite = Date.now() + 17000;
   let muerto = false;
 
   for (const i of orden) {
@@ -500,15 +540,14 @@ export async function resolve(ref) {
     kino.log("intento " + i + " " + s.nombre);
 
     let stream = null;
-    if (esDirecto(s.url) || esHls(s.url)) {
+    if (esDirecto(s.url)) {
       stream = { url: s.url, mime: mimeDe(s.url) };
     } else {
       try {
         const cap = await capturar(s.url);
         if (cap) {
           stream = { url: cap.url, mime: mimeDe(cap.url, cap.mime) };
-          const h = limpiarHeaders(cap.headers);
-          if (h) stream.headers = h;
+          stream.headers = cabecerasDe(cap, s.url);
         }
       } catch (e) {
         const cod = String((e && (e.code || e.message)) || "");
@@ -518,15 +557,20 @@ export async function resolve(ref) {
     }
 
     if (stream) {
-      rank[s.nombre] = { p: Math.min(puntosDe(rank, s.nombre) + 1, 20), f: 0 };
+      const abre = await probar(stream);
+      if (!abre) {
+        rank[claveDe(s)] = { p: Math.max(puntosDe(rank, claveDe(s)) - 1, -20), f: Date.now() };
+        continue;
+      }
+      rank[claveDe(s)] = { p: Math.min(puntosDe(rank, claveDe(s)) + 1, 20), f: 0 };
       await guardarRank(rank);
-      const alt = todas.filter((t) => t.i !== i).slice(0, MAX_ALT).map((t) => ({ label: t.label, ref: t.ref }));
+      const alt = todas.filter((x) => x.i !== i).slice(0, MAX_ALT).map((x) => ({ label: x.label, ref: x.ref }));
       if (alt.length) stream.alternatives = alt;
       kino.log("elegido " + i + " " + String(stream.url).slice(0, 150));
       return stream;
     }
 
-    rank[s.nombre] = { p: Math.max(puntosDe(rank, s.nombre) - 1, -20), f: Date.now() };
+    rank[claveDe(s)] = { p: Math.max(puntosDe(rank, claveDe(s)) - 1, -20), f: Date.now() };
   }
 
   await guardarRank(rank);

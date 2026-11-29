@@ -2,7 +2,7 @@
 // Token: sha256(cert:paquete::seed:minutoEpoch).minutoEpoch
 // Servidores: base64(base64) -> AES-256-CBC (llave e IV fijos del sitio) -> JSON
 
-const VERSION_PLUGIN = "1.3.3";
+const VERSION_PLUGIN = "1.3.5";
 
 const BASE = "https://pelisjuanita.com/tv/app";
 const ORIGEN = "https://pelisjuanita.com";
@@ -363,7 +363,7 @@ async function capturar(url) {
   await kino.sleep(0);
   const r = await kino.browser.capture(url, {
     captureAll: kino.browser.captureAll === true,
-    timeoutMs: 7000
+    timeoutMs: 6000
   });
   try { kino.log("cruda " + sinQuery(JSON.stringify(r)).slice(0, 260)); } catch (e) {}
 
@@ -667,7 +667,7 @@ export async function resolve(ref) {
   if (pedido >= 0 && lista[pedido]) orden.push(pedido);
   for (const i of indices) {
     if (i === pedido) continue;
-    if (orden.length >= 4) break;
+    if (orden.length >= 6) break;
     orden.push(i);
   }
 
@@ -675,6 +675,10 @@ export async function resolve(ref) {
   const fin = inicio + 19000;
   let muerto = false;
   let cambio = false;
+  let ganador = null;
+  let fuera = false;
+  let cola = Promise.resolve();
+  const turno = () => { let libera; const prev = cola; cola = new Promise((r) => { libera = r; }); return prev.then(() => libera); };
   const penaliza = (s, n) => { rank[s.nombre] = Math.max((Number(rank[s.nombre]) || 0) - n, -20); cambio = true; };
 
   // Un servidor: captura el video y comprueba que abre. Devuelve el video o null.
@@ -687,7 +691,21 @@ export async function resolve(ref) {
       stream = { url: s.url, mime: mimeDe(s.url) };
     } else {
       try {
-        const cap = await capturar(s.url);
+        // El navegador oculto de Kino solo abre UNA página a la vez: los servidores hacen fila (el mejor primero)
+        // y la revisión del enlace se hace fuera de la fila, para que el siguiente ya arranque mientras tanto.
+        const libera = await turno();
+        let cap = null;
+        try {
+          if (ganador || fuera || muerto) { return null; }
+          for (let k = 0; k < 8; k++) {
+            try { cap = await capturar(s.url); break; }
+            catch (e2) {
+              const c2 = String((e2 && (e2.code || e2.message)) || "");
+              if (c2.indexOf("busy") >= 0 && !ganador && !fuera && Date.now() < fin - 3000) { await kino.sleep(500); continue; }
+              throw e2;
+            }
+          }
+        } finally { libera(); }
         if (cap) {
           stream = { url: cap.url, mime: mimeDe(cap.url, cap.mime) };
           const h = limpiarHeaders(cap.headers);
@@ -697,12 +715,12 @@ export async function resolve(ref) {
         const cod = String((e && (e.code || e.message)) || "");
         kino.log("fallo " + i + ": " + cod.slice(0, 80));
         if (cod.indexOf("not_allowed") >= 0) muerto = true;
-        penaliza(s, /timeout/i.test(cod) ? 3 : 1); // un servidor que se queda esperando baja más
+        if (cod.indexOf("busy") < 0) penaliza(s, /timeout/i.test(cod) ? 3 : 1); // un servidor que se queda esperando baja más; "ocupado" no es culpa suya
         return null;
       }
     }
     if (!stream) { penaliza(s, 1); return null; }
-    const v = await abre(stream, Math.max(1500, Math.min(3000, fin - Date.now() - 500)));
+    const v = await abre(stream, Math.max(1200, Math.min(2500, fin - Date.now() - 500)));
     kino.log("revisión " + i + " " + s.nombre + ": " + v.why);
     if (!v.ok) { penaliza(s, 3); return { i, s, stream, malo: true }; }
     return { i, s, stream };
@@ -715,17 +733,34 @@ export async function resolve(ref) {
     promesas.forEach((pr) => pr.then((v) => { if (v && !v.malo) res(v); }, () => {}).then(() => { if (--n === 0) res(null); }));
   });
 
-  // Si la persona eligió un servidor, va solo; si no, los dos mejores se prueban a la vez.
-  const grupos = pedido >= 0 && orden[0] === pedido ? [[orden[0]], orden.slice(1, 3), orden.slice(3)] : [orden.slice(0, 2), orden.slice(2, 3), orden.slice(3)];
+  // CARRERA: todos los servidores se ponen en fila (el elegido o el mejor primero) y gana el primero que entrega
+  // video, sin esperar a los demás.
   const rechazados = [];
-  let ganador = null;
-  for (const g of grupos) {
-    if (!g.length || muerto) continue;
-    if (Date.now() + 9000 > fin && ganador === null && g !== grupos[0]) { kino.log("sin tiempo para más servidores"); break; }
-    const trabajos = g.map((i) => intentar(i).then((r) => { if (r && r.malo) rechazados.push(r); return r; }));
-    ganador = await primero(trabajos);
-    if (ganador) break;
-  }
+  const espera = async (ms) => { let r = ms; while (r > 0 && !ganador && !fuera) { const x = Math.min(r, 1000); await kino.sleep(x); r -= x; } };
+  const carrera = new Promise((res) => {
+    let vivos = 0;
+    let lanzados = 0;
+    const terminar = () => { if (vivos === 0 && lanzados === orden.length) res(null); };
+    orden.forEach((i, k) => {
+      vivos++;
+      lanzados++;
+      (async () => {
+        const demora = 0;
+        if (demora) await espera(demora);
+        if (ganador || fuera || muerto) return null;
+        const r = await intentar(i);
+        if (r && r.malo) rechazados.push(r);
+        if (r && !r.malo && !ganador) { ganador = r; res(r); }
+        return null;
+      })().then(() => {}, () => {}).then(() => { vivos--; terminar(); });
+    });
+    (async () => {
+      while (!ganador && Date.now() < fin) await kino.sleep(500);
+      if (!ganador) { fuera = true; kino.log("se acabó el tiempo"); res(null); }
+    })().then(() => {}, () => {});
+  });
+  await carrera;
+  if (ganador) kino.log("ganó el servidor " + ganador.i + " a los " + (Date.now() - inicio) + " ms");
 
   if (ganador) {
     rank[ganador.s.nombre] = Math.min((Number(rank[ganador.s.nombre]) || 0) + 1, 20);

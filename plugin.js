@@ -2,13 +2,13 @@
 // Token: sha256(cert:paquete::seed:minutoEpoch).minutoEpoch
 // Servidores: base64(base64) -> AES-256-CBC (llave e IV fijos del sitio) -> JSON
 
-const VERSION_PLUGIN = "1.3.5";
+const VERSION_PLUGIN = "1.3.6";
 
 const BASE = "https://pelisjuanita.com/tv/app";
 const ORIGEN = "https://pelisjuanita.com";
 const CERT = "9381e4d77c1d42a3d02472331249bed8e76a8df6af7082214ea8fcfc30aa653d";
 const PKG  = "com.pelisjuanita.app";
-const VK   = "TuClaveSecretaSuperSeguraParaServidores2026!#".slice(0, 32);
+// La llave de los servidores va sellada en kino-plugin.json (secreto "llave").
 const KK   = "1234567890123456";
 const UA   = "Mozilla/5.0 (Linux; Android 14; Pixel 8 Pro) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/121.0.0.0 Mobile Safari/537.36";
 const HDR  = { "User-Agent": UA, Accept: "application/json" };
@@ -233,7 +233,7 @@ async function descifrarTexto(txt) {
   for (const data of intentos) {
     try {
       const plano = await kino.crypto.decrypt("aes-256-cbc", {
-        key: VK, iv: KK, data,
+        key: kino.secret("llave"), iv: KK, data,
         keyEncoding: "utf8", ivEncoding: "utf8",
         inputEncoding: "base64", outputEncoding: "utf8"
       });

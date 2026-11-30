@@ -2,7 +2,7 @@
   "id": "pelisjuanita",
   "name": "MovieX",
   "description": "Películas y series, en español.",
-  "version": "1.3.5",
+  "version": "1.3.6",
   "apiVersion": 20,
   "entry": "plugin.js",
   "icon": "",
@@ -15,6 +15,9 @@
   "fetchHosts": "any",
   "streamHosts": "any",
   "browser": true,
+  "secrets": {
+    "llave": "kino-sealed:v1:72hKsZe0N2BRpte6DE3k7qa9X4RFjpzgATJmqXaXow_mRRc901VlkbMT7KK8fOwIXYVxy_-VtANY1Z5TLvAV0XxNVJl0xfR6tMgNSD3-kQtlLNb0g68hrrk5SHg"
+  },
   "capabilities": [
     "home",
     "search",
